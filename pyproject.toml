@@ -1,0 +1,44 @@
+[project]
+name = "infer-bench"
+version = "0.1.0"
+description = "Lightweight LLM inference load tester and SLO regression harness"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.11,<4",
+    "pyyaml>=6.0,<7",
+]
+
+[project.scripts]
+infer-bench = "infer_bench.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/infer_bench"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "t01: T01 mock SSE server acceptance",
+    "t02: T02 load runner and metrics acceptance",
+    "t03: T03 CLI and SLO regression gate acceptance",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

@@ -1,0 +1,10 @@
+name: smoke-mock
+model: mock-llm
+num_requests: 12
+max_concurrency: 4
+arrival_rate_rps: null
+prompt_chars: 128
+shared_prefix_ratio: 0.5
+max_tokens: 6
+timeout_s: 5.0
+seed: 42

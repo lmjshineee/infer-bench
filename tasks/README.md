@@ -6,7 +6,14 @@
 |---|---|---|---|---|
 | [T01-mock-sse-server.md](T01-mock-sse-server.md) | `feat/t01-mock-sse` | 无（已合入 `main`） | `done` | `MockSSEServer`（TTFT/ITL/前缀缓存/故障断连注入） |
 | [T02-load-runner-metrics.md](T02-load-runner-metrics.md) | `feat/t02-runner-metrics` | `T01` 已合入（已合入 `main`） | `done` | YAML 场景、分位数聚合、并发压测与 SSE 解析 |
-| [T03-cli-regression-gate.md](T03-cli-regression-gate.md) | `feat/t03-cli-compare` | `T01` + `T02` 已合入（立即可派） | `ready` | `compare_reports` SLO 门禁与 `cli.py` 三个子命令 |
+| [T03-cli-regression-gate.md](T03-cli-regression-gate.md) | `feat/t03-cli-compare` | `T01` + `T02` 已合入（已合入 `main`） | `done` | `compare_reports` SLO 门禁与 `cli.py` 三个子命令 |
+
+## v1 · 高并发同题盲赛
+
+| 任务单 | 分支名 | 依赖 | 状态 | 核心交付 |
+|---|---|---|---|---|
+| [V1A-python-opt.md](V1A-python-opt.md) | `feat/v1-python-opt` | v0 已合入 `main` | `ready` | 移除连接池暗上限、goodput 口径与热路径优化 |
+| [V1B-rust-engine.md](V1B-rust-engine.md) | `feat/v1-rust-engine` | v0 已合入 `main` | `ready` | `engines/rust` 高性能 Rust CLI，输出同构 JSON 报告 |
 
 ## v1 待定优化备忘
 - `metrics.py` 的 `rps` 口径目前为 `total_requests / duration`（含失败请求），v1 盲赛对比前建议明确或切换为 goodput（`completed_requests / duration`）。

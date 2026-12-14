@@ -276,7 +276,8 @@ def test_aggregate_report_isolates_failed_requests_from_latency() -> None:
     assert report.e2e_ms.max == pytest.approx(60.0)
     # Only the two successful requests contribute output tokens: 5 tokens / 2 s.
     assert report.output_tokens_per_sec == pytest.approx(2.5)
-    assert report.rps == pytest.approx(2.0)
+    # V1A: rps is goodput, i.e. completed_requests / duration_s (not total_requests).
+    assert report.rps == pytest.approx(1.0)
 
 
 def test_aggregate_report_on_empty_records_reports_zeros() -> None:

@@ -1,9 +1,8 @@
-"""Async OpenAI-compatible SSE load runner (T02)."""
+"""Async OpenAI-compatible SSE load runner (T02 + V1A hot-path tuning)."""
 
 from __future__ import annotations
 
 import asyncio
-import codecs
 import json
 import time
 from typing import Any
@@ -16,8 +15,25 @@ from infer_bench.schemas import BenchmarkReport, RequestRecord, ScenarioConfig
 
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 
-_SSE_DATA_FIELD = "data"
+_SSE_DATA_FIELD = b"data"
+_SSE_DATA_FIELD_SEPARATOR = b":"
+_SSE_COMMENT_PREFIX = b":"
+_NEWLINE = b"\n"
+_CARRIAGE_RETURN = b"\r"
 _DONE_SENTINEL = "[DONE]"
+
+# V1A: aiohttp's TCPConnector defaults to limit=100, which silently queues requests once
+# max_concurrency exceeds 100. 0 (aiohttp's "unlimited") hands all limiting to the
+# asyncio.Semaphore so the scenario is the single source of truth for concurrency.
+_CONNECTOR_UNLIMITED = 0
+
+# Let the event loop start in-flight work while a large unpaced batch is dispatched,
+# instead of serialising every dispatch before the first connect happens.
+_DISPATCH_YIELD_EVERY = 32
+
+# Compact separators: the mock/OpenAI SSE protocol does not need pretty JSON, and the
+# request body is (re)built only once per request up front.
+_JSON_SEPARATORS = (",", ":")
 
 
 class _MalformedChunkError(ValueError):
@@ -28,46 +44,54 @@ class SSEStreamDecoder:
     """Incremental SSE decoder that is immune to half-line and sticky network chunks.
 
     TCP gives no framing guarantees, so a chunk may contain several ``data:`` frames, half
-    a frame, or split a multi-byte UTF-8 character. Bytes are therefore fed through an
-    incremental UTF-8 decoder and lines are only consumed once their ``\\n`` arrived.
+    a frame, or split a multi-byte UTF-8 character. Framing is therefore done on *bytes*
+    and only complete lines are decoded, which keeps a split UTF-8 sequence inside the
+    buffer instead of corrupting it.
 
     A trailing line that never got its newline before EOF is intentionally *not* emitted:
     an unterminated frame is a truncated stream, and the caller must classify it as such
     instead of parsing a half-written payload.
     """
 
+    __slots__ = ("_buffer",)
+
     def __init__(self) -> None:
-        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self._buffer = ""
+        self._buffer = bytearray()
 
     def feed(self, chunk: bytes) -> list[str]:
         """Consume raw bytes and return the ``data:`` payloads of all completed lines."""
-        self._buffer += self._decoder.decode(chunk)
+        buffer = self._buffer
+        if not chunk:
+            return []
+        buffer += chunk
         payloads: list[str] = []
+        consumed = 0
         while True:
-            newline = self._buffer.find("\n")
+            newline = buffer.find(_NEWLINE, consumed)
             if newline < 0:
-                return payloads
-            line = self._buffer[:newline]
-            self._buffer = self._buffer[newline + 1 :]
-            payload = _parse_sse_line(line)
+                break
+            payload = _parse_sse_line(buffer[consumed:newline])
+            consumed = newline + 1
             if payload is not None:
                 payloads.append(payload)
+        if consumed:
+            del buffer[:consumed]
+        return payloads
 
 
-def _parse_sse_line(line: str) -> str | None:
+def _parse_sse_line(line: bytes) -> str | None:
     """Extract the payload of one ``data:`` line; ignore comments, blanks and other fields."""
-    if line.endswith("\r"):
+    if line.endswith(_CARRIAGE_RETURN):
         line = line[:-1]
-    if not line or line.startswith(":"):
+    if not line or line.startswith(_SSE_COMMENT_PREFIX):
         # Blank separator line, or a ": keep-alive" style comment.
         return None
-    field_name, separator, value = line.partition(":")
+    field_name, separator, value = line.partition(_SSE_DATA_FIELD_SEPARATOR)
     if not separator or field_name.strip() != _SSE_DATA_FIELD:
         # event:/id:/retry: and any non-`data` field carry no token.
         return None
     payload = value.strip()
-    return payload or None
+    return payload.decode("utf-8", "replace") if payload else None
 
 
 def _extract_content(event: Any) -> str | None:
@@ -103,27 +127,37 @@ def _extract_content(event: Any) -> str | None:
 
 
 def _request_headers(api_key: str | None) -> dict[str, str]:
-    headers = {"Accept": "text/event-stream"}
+    """Build the per-run header set once; the returned dict is reused by every request."""
+    headers = {
+        "Accept": "text/event-stream",
+        "Content-Type": "application/json",
+    }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
 
-def _request_payload(scenario: ScenarioConfig, prompt: str) -> dict[str, Any]:
-    return {
+def _request_body(scenario: ScenarioConfig, prompt: str) -> bytes:
+    """Pre-serialise one request body.
+
+    JSON encoding is pure client overhead; doing it up front keeps it out of the measured
+    TTFT window and out of the per-request hot path.
+    """
+    payload: dict[str, Any] = {
         "model": scenario.model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
         "max_tokens": scenario.max_tokens,
     }
+    return json.dumps(payload, separators=_JSON_SEPARATORS).encode("utf-8")
 
 
 async def _stream_once(
     session: aiohttp.ClientSession,
     url: str,
-    scenario: ScenarioConfig,
-    prompt: str,
-    api_key: str | None,
+    body: bytes,
+    headers: dict[str, str],
+    timeout: aiohttp.ClientTimeout,
 ) -> RequestRecord:
     """Issue one streaming request and measure TTFT / ITL / E2E for it.
 
@@ -138,51 +172,58 @@ async def _stream_once(
     """
     started = time.perf_counter()
     saw_body = False
-    timeout = aiohttp.ClientTimeout(total=scenario.timeout_s)
 
     try:
         async with session.post(
             url,
-            json=_request_payload(scenario, prompt),
-            headers=_request_headers(api_key),
+            data=body,
+            headers=headers,
             timeout=timeout,
         ) as response:
-            if not 200 <= response.status < 300:
+            status = response.status
+            if not 200 <= status < 300:
                 return RequestRecord(
                     ok=False,
-                    error_type=f"http_{response.status}",
-                    status_code=response.status,
+                    error_type=f"http_{status}",
+                    status_code=status,
                 )
 
             decoder = SSEStreamDecoder()
+            feed = decoder.feed
+            content_stream = response.content
             first_token_at: float | None = None
             last_token_at: float | None = None
             itl_ms: list[float] = []
             output_tokens = 0
             done_at: float | None = None
+            done_seen = False
 
-            async for chunk in response.content.iter_any():
+            # ``readany()`` is what ``iter_any()`` wraps; calling it directly avoids one
+            # async-generator frame per SSE frame in the hot path.
+            while True:
+                chunk = await content_stream.readany()
                 if not chunk:
-                    continue
+                    # EOF: the stream ended (cleanly or not) before any [DONE] frame.
+                    break
                 saw_body = True
-                for data in decoder.feed(chunk):
+                for data in feed(chunk):
                     if data == _DONE_SENTINEL:
                         done_at = time.perf_counter()
+                        done_seen = True
                         break
                     try:
-                        event = json.loads(data)
-                        content = _extract_content(event)
+                        content = _extract_content(json.loads(data))
                     except json.JSONDecodeError:
                         return RequestRecord(
                             ok=False,
                             error_type="invalid_json",
-                            status_code=response.status,
+                            status_code=status,
                         )
                     except _MalformedChunkError:
                         return RequestRecord(
                             ok=False,
                             error_type="invalid_payload",
-                            status_code=response.status,
+                            status_code=status,
                         )
                     if content is None:
                         continue
@@ -193,7 +234,7 @@ async def _stream_once(
                         itl_ms.append((now - last_token_at) * 1000.0)
                     last_token_at = now
                     output_tokens += 1
-                if done_at is not None:
+                if done_seen:
                     # Nothing after [DONE] is part of the contract; stop reading.
                     break
 
@@ -201,7 +242,7 @@ async def _stream_once(
                 return RequestRecord(
                     ok=False,
                     error_type="incomplete_stream",
-                    status_code=response.status,
+                    status_code=status,
                 )
             return RequestRecord(
                 ok=True,
@@ -209,7 +250,7 @@ async def _stream_once(
                 itl_ms=itl_ms,
                 e2e_ms=(done_at - started) * 1000.0,
                 output_tokens=output_tokens,
-                status_code=response.status,
+                status_code=status,
             )
     except TimeoutError:
         # Covers asyncio.TimeoutError / aiohttp's ServerTimeoutError and ClientTimeout.
@@ -225,14 +266,14 @@ async def _run_guarded(
     semaphore: asyncio.Semaphore,
     session: aiohttp.ClientSession,
     url: str,
-    scenario: ScenarioConfig,
-    prompt: str,
-    api_key: str | None,
+    body: bytes,
+    headers: dict[str, str],
+    timeout: aiohttp.ClientTimeout,
 ) -> RequestRecord:
     """Run one request under the concurrency limit, always producing a record."""
     async with semaphore:
         try:
-            return await _stream_once(session, url, scenario, prompt, api_key)
+            return await _stream_once(session, url, body, headers, timeout)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # a bug must surface as a counted failure, never be dropped
@@ -250,15 +291,27 @@ async def run_benchmark(
     if scenario.max_concurrency <= 0:
         raise ValueError(f"max_concurrency must be > 0, got {scenario.max_concurrency}")
 
+    arrival_rate = scenario.arrival_rate_rps
+    if arrival_rate is not None and arrival_rate <= 0:
+        # Guarded here too (not just in the YAML loader): run_benchmark is public API and
+        # a non-positive rate would make i / arrival_rate -inf/undefined instead of paced.
+        raise ValueError(f"arrival_rate_rps must be > 0 when set, got {arrival_rate}")
+
     url = target_url.rstrip("/") + CHAT_COMPLETIONS_PATH
     prompts = generate_prompts(scenario)
+    headers = _request_headers(api_key)
+    bodies = [_request_body(scenario, prompt) for prompt in prompts]
+    timeout = aiohttp.ClientTimeout(total=scenario.timeout_s)
     semaphore = asyncio.Semaphore(scenario.max_concurrency)
-    arrival_rate = scenario.arrival_rate_rps
 
     started = time.perf_counter()
     tasks: list[asyncio.Task[RequestRecord]] = []
-    async with aiohttp.ClientSession() as session:
-        for index, prompt in enumerate(prompts):
+    connector = aiohttp.TCPConnector(
+        limit=_CONNECTOR_UNLIMITED,
+        limit_per_host=_CONNECTOR_UNLIMITED,
+    )
+    async with aiohttp.ClientSession(connector=connector) as session:
+        for index, body in enumerate(bodies):
             if arrival_rate is not None:
                 # Open-loop pacing: request i is dispatched at i / rps seconds after start.
                 # Sleeping here (instead of in the worker) keeps the schedule accurate even
@@ -266,9 +319,13 @@ async def run_benchmark(
                 delay = (started + index / arrival_rate) - time.perf_counter()
                 if delay > 0.0:
                     await asyncio.sleep(delay)
+            elif index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
+                # Unpaced bursts: yield so already-created requests progress while the
+                # rest of the batch is still being dispatched.
+                await asyncio.sleep(0)
             tasks.append(
                 asyncio.create_task(
-                    _run_guarded(semaphore, session, url, scenario, prompt, api_key)
+                    _run_guarded(semaphore, session, url, body, headers, timeout)
                 )
             )
         # Every task resolves to a RequestRecord (failures are converted, not raised), so

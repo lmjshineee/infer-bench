@@ -1,14 +1,18 @@
-//! `infer-bench-rs run` command line: argument parsing, exit codes and report writing.
+//! `infer-bench-rs` command line: argument parsing, exit codes and report writing.
 //!
 //! Exit-code contract (mirrors `infer-bench`):
 //!
 //! * `0` -- the run completed and the JSON report was written (this holds even when some
-//!   requests failed: failures are data, not a CLI error).
+//!   requests failed: failures are data, not a CLI error), or the mock server shut down
+//!   cleanly after SIGINT/SIGTERM.
 //! * `1` -- usage/runtime problem: bad arguments, unreadable scenario, unusable target,
-//!   unwritable output path. Reported as one line on stderr, never as a panic.
+//!   unwritable output path, unbindable mock address. Reported as one line on stderr,
+//!   never as a panic.
 
+use std::io::Write;
 use std::path::Path;
 
+use crate::mock::{self, MockConfig};
 use crate::report::BenchmarkReport;
 use crate::runner::run_benchmark;
 use crate::scenario::load_scenario;
@@ -18,13 +22,27 @@ const BIN_NAME: &str = "infer-bench-rs";
 const USAGE: &str = "\
 USAGE:
     infer-bench-rs run --scenario <path.yaml> --target <base_url> --out <report.json> [--api-key <key>]
+    infer-bench-rs mock [--host <host>] [--port <port>] [--ttft-ms <ms>] [--itl-ms <ms>] \
+[--output-tokens <n>] [--prefix-factor <factor>]
 
-OPTIONS:
-    --scenario <path>   scenario YAML (ScenarioConfig fields)
-    --target <url>      base URL of the OpenAI-compatible server
-    --out <path>        path of the JSON BenchmarkReport to write
-    --api-key <key>     optional bearer token
-    -h, --help          print this help
+RUN OPTIONS:
+    --scenario <path>      scenario YAML (ScenarioConfig fields)
+    --target <url>         base URL of the OpenAI-compatible server
+    --out <path>           path of the JSON BenchmarkReport to write
+    --api-key <key>        optional bearer token
+
+MOCK OPTIONS (a value may also be written as --flag=value):
+    --host <host>          bind address (default 127.0.0.1)
+    --port <port>          bind port; 0 asks the OS for a free port (default 0)
+    --ttft-ms <ms>         time to first token, prefix-cache hit scaled by --prefix-factor
+                           (default 5)
+    --itl-ms <ms>          inter-token latency (default 1)
+    --output-tokens <n>    tokens per response when the request omits max_tokens (default 8)
+    --prefix-factor <f>    TTFT multiplier for an already-seen prompt prefix (default 1.0)
+
+    -h, --help             print this help
+
+`mock` prints its listening URL on stdout and exits 0 on SIGINT/SIGTERM.
 ";
 
 /// Parsed `run` invocation.
@@ -36,9 +54,16 @@ pub struct RunArgs {
     pub api_key: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Parsed `mock` invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MockArgs {
+    pub config: MockConfig,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum Parsed {
     Run(RunArgs),
+    Mock(MockArgs),
     Help,
 }
 
@@ -49,24 +74,26 @@ fn usage_error(message: impl Into<String>) -> String {
 /// Parse the argument list (everything after the executable name).
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let Some(command) = args.first() else {
-        return Err(usage_error("missing subcommand, expected 'run'"));
+        return Err(usage_error("missing subcommand, expected 'run' or 'mock'"));
     };
     match command.as_str() {
-        "-h" | "--help" | "help" => return Ok(Parsed::Help),
-        "run" => {}
-        other => {
-            return Err(usage_error(format!(
-                "unknown subcommand '{other}', expected 'run'"
-            )))
-        }
+        "-h" | "--help" | "help" => Ok(Parsed::Help),
+        "run" => parse_run_args(&args[1..]),
+        "mock" => parse_mock_args(&args[1..]),
+        other => Err(usage_error(format!(
+            "unknown subcommand '{other}', expected 'run' or 'mock'"
+        ))),
     }
+}
 
+/// Parse the flags of the `run` subcommand.
+fn parse_run_args(args: &[String]) -> Result<Parsed, String> {
     let mut scenario: Option<String> = None;
     let mut target: Option<String> = None;
     let mut out: Option<String> = None;
     let mut api_key: Option<String> = None;
 
-    let mut index = 1usize;
+    let mut index = 0usize;
     while index < args.len() {
         let raw = args[index].as_str();
         index += 1;
@@ -112,6 +139,134 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         out: out.ok_or_else(|| usage_error("missing required argument '--out'"))?,
         api_key,
     }))
+}
+
+/// Parse the flags of the `mock` subcommand; every flag is optional.
+fn parse_mock_args(args: &[String]) -> Result<Parsed, String> {
+    let mut config = MockConfig::default();
+    let mut seen: Vec<&str> = Vec::new();
+
+    let mut index = 0usize;
+    while index < args.len() {
+        let raw = args[index].as_str();
+        index += 1;
+
+        if raw == "-h" || raw == "--help" {
+            return Ok(Parsed::Help);
+        }
+        let (flag, inline) = match raw.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (raw, None),
+        };
+        if !matches!(
+            flag,
+            "--host"
+                | "--port"
+                | "--ttft-ms"
+                | "--itl-ms"
+                | "--output-tokens"
+                | "--prefix-factor"
+        ) {
+            return Err(usage_error(format!("unrecognized argument '{raw}'")));
+        }
+        if seen.contains(&flag) {
+            return Err(usage_error(format!("argument '{flag}' was given twice")));
+        }
+        seen.push(flag);
+        let value = match inline {
+            Some(value) => value,
+            None => {
+                let Some(next) = args.get(index) else {
+                    return Err(usage_error(format!("argument '{flag}' needs a value")));
+                };
+                index += 1;
+                next.clone()
+            }
+        };
+        if value.is_empty() {
+            return Err(usage_error(format!("argument '{flag}' must not be empty")));
+        }
+        match flag {
+            "--host" => config.host = value,
+            "--port" => {
+                config.port = value.parse::<u16>().map_err(|_| {
+                    usage_error(format!(
+                        "argument '--port' expects an integer in 0..=65535, got '{value}'"
+                    ))
+                })?
+            }
+            "--ttft-ms" => config.ttft_ms = parse_seconds("--ttft-ms", &value)?,
+            "--itl-ms" => config.itl_ms = parse_seconds("--itl-ms", &value)?,
+            "--output-tokens" => {
+                config.output_tokens = value.parse::<u32>().map_err(|_| {
+                    usage_error(format!(
+                        "argument '--output-tokens' expects an integer, got '{value}'"
+                    ))
+                })?
+            }
+            // `seen` above guarantees this is `--prefix-factor`.
+            _ => config.prefix_factor = parse_seconds("--prefix-factor", &value)?,
+        }
+    }
+
+    config.validate()?;
+    Ok(Parsed::Mock(MockArgs { config }))
+}
+
+/// Parse a non-negative, finite duration/multiplier given in milliseconds.
+fn parse_seconds(flag: &str, value: &str) -> Result<f64, String> {
+    let parsed = value.parse::<f64>().map_err(|_| {
+        usage_error(format!("argument '{flag}' expects a number, got '{value}'"))
+    })?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(usage_error(format!(
+            "argument '{flag}' expects a finite value >= 0, got '{value}'"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Build the multi-threaded Tokio runtime used by both subcommands.
+fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(std::thread::available_parallelism().map_or(4, |value| value.get()))
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start Tokio runtime: {error}"))
+}
+
+/// Announce the bound URL immediately; a load script may start reading it right away.
+fn announce_listening(url: &str) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{BIN_NAME} mock listening on {url}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| format!("cannot write the listening URL to stdout: {error}"))
+}
+
+/// Resolve when the process is asked to stop (SIGINT or SIGTERM).
+#[cfg(unix)]
+fn shutdown_signals() -> Result<impl std::future::Future<Output = ()>, String> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt())
+        .map_err(|error| format!("cannot install the SIGINT handler: {error}"))?;
+    let mut terminate = signal(SignalKind::terminate())
+        .map_err(|error| format!("cannot install the SIGTERM handler: {error}"))?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signals() -> Result<impl std::future::Future<Output = ()>, String> {
+    Ok(async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("{BIN_NAME}: warning: cannot listen for Ctrl-C: {error}");
+        }
+    })
 }
 
 /// Write the report exactly like the Python CLI: pretty JSON plus a trailing newline,
@@ -187,11 +342,18 @@ where
             return 1;
         }
     };
-    let Parsed::Run(args) = parsed else {
-        print!("{USAGE}");
-        return 0;
-    };
+    match parsed {
+        Parsed::Help => {
+            print!("{USAGE}");
+            0
+        }
+        Parsed::Run(args) => run_benchmark_command(args),
+        Parsed::Mock(args) => run_mock_command(args),
+    }
+}
 
+/// `run`: load-test one target and write the JSON report.
+fn run_benchmark_command(args: RunArgs) -> i32 {
     let scenario = match load_scenario(&args.scenario) {
         Ok(scenario) => scenario,
         Err(error) => {
@@ -200,14 +362,10 @@ where
         }
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(std::thread::available_parallelism().map_or(4, |value| value.get()))
-        .enable_all()
-        .build()
-    {
+    let runtime = match build_runtime() {
         Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("{BIN_NAME}: error: cannot start Tokio runtime: {error}");
+        Err(message) => {
+            eprintln!("{BIN_NAME}: error: {message}");
             return 1;
         }
     };
@@ -233,6 +391,40 @@ where
     print_summary(&report);
     println!("report written to: {}", args.out);
     0
+}
+
+/// `mock`: serve until SIGINT/SIGTERM, then exit 0 (or 1 on a startup error).
+fn run_mock_command(args: MockArgs) -> i32 {
+    let config = args.config;
+    if let Err(message) = config.validate() {
+        eprintln!("{BIN_NAME}: error: {message}");
+        return 1;
+    }
+
+    let runtime = match build_runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            eprintln!("{BIN_NAME}: error: {message}");
+            return 1;
+        }
+    };
+
+    let outcome = runtime.block_on(async move {
+        // Install the handlers before the socket is announced so an early signal is seen.
+        let shutdown = shutdown_signals()?;
+        let (listener, address) = mock::bind(&config).await?;
+        announce_listening(&mock::listening_url(&config.host, address.port()))?;
+        mock::serve(listener, config, shutdown).await
+    });
+    drop(runtime);
+
+    match outcome {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("{BIN_NAME}: error: {message}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +515,91 @@ mod tests {
     fn help_is_not_an_error() {
         assert_eq!(parse_args(&args(&["--help"])).unwrap(), Parsed::Help);
         assert_eq!(parse_args(&args(&["run", "--help"])).unwrap(), Parsed::Help);
+        assert_eq!(parse_args(&args(&["mock", "--help"])).unwrap(), Parsed::Help);
+    }
+
+    #[test]
+    fn mock_defaults_match_the_v1d_contract() {
+        let parsed = parse_args(&args(&["mock"])).unwrap();
+        assert_eq!(
+            parsed,
+            Parsed::Mock(MockArgs {
+                config: MockConfig::default()
+            })
+        );
+        let Parsed::Mock(mock) = parsed else {
+            panic!("expected a mock invocation");
+        };
+        assert_eq!(mock.config.host, "127.0.0.1");
+        assert_eq!(mock.config.port, 0);
+        assert_eq!(mock.config.ttft_ms, 5.0);
+        assert_eq!(mock.config.itl_ms, 1.0);
+        assert_eq!(mock.config.output_tokens, 8);
+        assert_eq!(mock.config.prefix_factor, 1.0);
+    }
+
+    #[test]
+    fn mock_parses_every_flag_in_any_order() {
+        for values in [
+            vec![
+                "mock",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "9123",
+                "--ttft-ms",
+                "12.5",
+                "--itl-ms",
+                "0.5",
+                "--output-tokens",
+                "4",
+                "--prefix-factor",
+                "0.25",
+            ],
+            vec![
+                "mock",
+                "--prefix-factor=0.25",
+                "--output-tokens=4",
+                "--itl-ms=0.5",
+                "--ttft-ms=12.5",
+                "--port=9123",
+                "--host=0.0.0.0",
+            ],
+        ] {
+            let parsed = parse_args(&args(&values)).unwrap();
+            let Parsed::Mock(mock) = parsed else {
+                panic!("expected a mock invocation");
+            };
+            assert_eq!(mock.config.host, "0.0.0.0");
+            assert_eq!(mock.config.port, 9123);
+            assert_eq!(mock.config.ttft_ms, 12.5);
+            assert_eq!(mock.config.itl_ms, 0.5);
+            assert_eq!(mock.config.output_tokens, 4);
+            assert_eq!(mock.config.prefix_factor, 0.25);
+        }
+    }
+
+    #[test]
+    fn mock_rejects_usage_errors() {
+        for values in [
+            vec!["mock", "--bogus", "1"],
+            vec!["mock", "--port"],
+            vec!["mock", "--port=65536"],
+            vec!["mock", "--port=-1"],
+            vec!["mock", "--ttft-ms", "abc"],
+            vec!["mock", "--ttft-ms", "-1"],
+            vec!["mock", "--itl-ms", "NaN"],
+            vec!["mock", "--prefix-factor", "inf"],
+            vec!["mock", "--output-tokens", "0"],
+            vec!["mock", "--output-tokens", "8.5"],
+            vec!["mock", "--host", ""],
+            vec!["mock", "--host", "h", "--host", "h2"],
+        ] {
+            assert!(
+                parse_args(&args(&values)).is_err(),
+                "should be rejected: {values:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,10 +1,408 @@
-"""CLI entrypoint for infer-bench (T03)."""
+"""CLI entrypoint for infer-bench (T03).
+
+Implements the three subcommands from SPEC §4 (``mock`` / ``run`` / ``compare``).
+
+Exit-code contract:
+
+* ``0`` -- success, or ``compare`` found no SLO regression.
+* ``1`` -- runtime/usage problem: bad arguments, missing file, invalid JSON or an invalid
+  report field. These are always reported as a one-line message on stderr, never as an
+  uncaught traceback.
+* ``2`` -- ``compare`` only: at least one SLO gate regressed.
+"""
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import json
+import math
+import signal
+import sys
+from pathlib import Path
+from typing import NoReturn
+
+import yaml
+
+from infer_bench.compare import (
+    ERROR_RATE_KEY,
+    ITL_P95_KEY,
+    THROUGHPUT_KEY,
+    TTFT_P95_KEY,
+    compare_reports,
+)
+from infer_bench.mock_server import MockSSEServer
+from infer_bench.runner import run_benchmark
+from infer_bench.scenario import load_scenario
+from infer_bench.schemas import (
+    BenchmarkReport,
+    CompareResult,
+    CompareRules,
+    LatencyStats,
+    MockConfig,
+)
+
+EXIT_OK = 0
+EXIT_RUNTIME_ERROR = 1
+EXIT_SLO_REGRESSION = 2
+
+_RULE_WIDTH = 62
+
+
+class CLIUsageError(Exception):
+    """An argparse-level usage problem, mapped to exit code 1 instead of argparse's 2."""
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """Parser whose ``error()`` raises instead of calling ``sys.exit(2)``.
+
+    SPEC §4 fixes exit code ``1`` for parameter errors, so main() must be able to convert
+    a usage problem into a return value rather than let argparse terminate the process.
+    ``--help`` still exits with ``0`` through the stock ``parser.exit()`` path.
+    """
+
+    def error(self, message: str) -> NoReturn:
+        raise CLIUsageError(message)
+
+
+# --------------------------------------------------------------------------- parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the ``infer-bench`` argument parser (SPEC §4 contract)."""
+    parser = _ArgumentParser(
+        prog="infer-bench",
+        description="Load-test an OpenAI-compatible streaming endpoint and gate SLO regressions.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="{mock,run,compare}")
+
+    mock = subparsers.add_parser(
+        "mock", help="start the deterministic local mock SSE server", description="Mock server."
+    )
+    mock.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    mock.add_argument("--port", type=int, default=8080, help="bind port (default: 8080)")
+    mock.add_argument("--ttft-ms", type=float, default=80.0, help="simulated TTFT (default: 80)")
+    mock.add_argument("--itl-ms", type=float, default=20.0, help="simulated ITL (default: 20)")
+    mock.add_argument(
+        "--output-tokens", type=int, default=8, help="default tokens per response (default: 8)"
+    )
+    mock.add_argument(
+        "--prefix-factor",
+        type=float,
+        default=0.25,
+        help="TTFT multiplier on a prefix-cache hit (default: 0.25)",
+    )
+    mock.add_argument(
+        "--fail-rate", type=float, default=0.0, help="injected HTTP failure rate (default: 0.0)"
+    )
+    mock.add_argument(
+        "--disconnect-after-tokens",
+        type=int,
+        default=None,
+        help="drop the stream after N tokens (default: off)",
+    )
+
+    run = subparsers.add_parser("run", help="run a load test from a YAML scenario")
+    run.add_argument("--scenario", required=True, help="path to the scenario YAML file")
+    run.add_argument("--target", required=True, help="base URL of the target server")
+    run.add_argument("--out", required=True, help="path of the JSON report to write")
+    run.add_argument("--api-key", default=None, help="bearer token sent to the target")
+
+    compare = subparsers.add_parser("compare", help="gate a candidate report against a baseline")
+    compare.add_argument("baseline", help="baseline report JSON")
+    compare.add_argument("candidate", help="candidate report JSON")
+    compare.add_argument(
+        "--max-ttft-p95-pct",
+        type=float,
+        default=15.0,
+        help="allowed TTFT P95 increase in percent (default: 15)",
+    )
+    compare.add_argument(
+        "--max-itl-p95-pct",
+        type=float,
+        default=15.0,
+        help="allowed ITL P95 increase in percent (default: 15)",
+    )
+    compare.add_argument(
+        "--max-throughput-drop-pct",
+        type=float,
+        default=10.0,
+        help="allowed output throughput drop in percent (default: 10)",
+    )
+    compare.add_argument(
+        "--max-error-rate",
+        type=float,
+        default=0.01,
+        help="allowed candidate error rate ratio (default: 0.01)",
+    )
+    return parser
+
+
+# --------------------------------------------------------------------------- main
+
 
 def main(argv: list[str] | None = None) -> int:
-    raise NotImplementedError("T03: implement CLI main")
+    """Run one CLI invocation and return its exit code."""
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except CLIUsageError as exc:
+        parser.print_usage(sys.stderr)
+        return _fail(str(exc))
+
+    if args.command == "mock":
+        return _cmd_mock(args)
+    if args.command == "run":
+        return _cmd_run(args)
+    return _cmd_compare(args)
+
+
+def _fail(message: str) -> int:
+    print(f"infer-bench: error: {message}", file=sys.stderr)
+    return EXIT_RUNTIME_ERROR
+
+
+# --------------------------------------------------------------------------- mock
+
+
+def _mock_config(args: argparse.Namespace) -> MockConfig:
+    return MockConfig(
+        host=args.host,
+        port=args.port,
+        ttft_ms=args.ttft_ms,
+        itl_ms=args.itl_ms,
+        default_output_tokens=args.output_tokens,
+        prefix_cache_ttft_factor=args.prefix_factor,
+        fail_rate=args.fail_rate,
+        disconnect_after_tokens=args.disconnect_after_tokens,
+    )
+
+
+def _cmd_mock(args: argparse.Namespace) -> int:
+    try:
+        asyncio.run(_serve_mock(_mock_config(args)))
+    except KeyboardInterrupt:
+        # Ctrl+C is a requested shutdown, not an error.
+        print("infer-bench mock: stopped", file=sys.stderr)
+    except OSError as exc:
+        return _fail(f"cannot serve on {args.host}:{args.port}: {exc}")
+    return EXIT_OK
+
+
+async def _serve_mock(config: MockConfig) -> None:
+    """Serve until SIGINT/SIGTERM (or Ctrl+C where signal handlers are unavailable)."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            # Not supported on this platform/thread; KeyboardInterrupt fallback applies.
+            continue
+        installed.append(sig)
+    try:
+        async with MockSSEServer(config) as server:
+            print(f"infer-bench mock listening on {server.base_url}", flush=True)
+            print("press Ctrl+C to stop", flush=True)
+            await stop.wait()
+            print("infer-bench mock: shutting down", flush=True)
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+
+
+# --------------------------------------------------------------------------- run
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    try:
+        scenario = load_scenario(args.scenario)
+    except FileNotFoundError:
+        return _fail(f"scenario file not found: {args.scenario}")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return _fail(f"invalid scenario {args.scenario}: {exc}")
+
+    try:
+        report = asyncio.run(run_benchmark(scenario, args.target, api_key=args.api_key))
+    except KeyboardInterrupt:
+        return _fail("benchmark run interrupted before the report was written")
+    except (OSError, ValueError) as exc:
+        return _fail(f"benchmark run failed: {exc}")
+
+    out_path = Path(args.out)
+    try:
+        # ``mkdir(parents=True)`` also creates missing intermediate directories; the
+        # existing-directory case must stay a no-op rather than an error.
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        return _fail(f"cannot write report to {args.out}: {exc}")
+
+    _print_report_summary(report)
+    print(f"report written to: {out_path}")
+    return EXIT_OK
+
+
+def _format_stats_row(name: str, stats: LatencyStats | None) -> str:
+    if stats is None:
+        return f"{name:<9}{'-':>6}{'-':>10}{'-':>10}{'-':>10}{'-':>10}{'-':>10}"
+    return (
+        f"{name:<9}{stats.count:>6}{stats.mean:>10.2f}{stats.p50:>10.2f}"
+        f"{stats.p95:>10.2f}{stats.p99:>10.2f}{stats.max:>10.2f}"
+    )
+
+
+def _print_report_summary(report: BenchmarkReport) -> None:
+    print("=" * _RULE_WIDTH)
+    print(f"{'scenario':<20}{report.scenario}")
+    print(f"{'target':<20}{report.target_url}")
+    print(f"{'duration':<20}{report.duration_s:.3f} s")
+    print(f"{'requests':<20}{report.total_requests} total, ", end="")
+    print(f"{report.completed_requests} ok, {report.failed_requests} failed")
+    print(f"{'error rate':<20}{report.error_rate * 100.0:.2f}%")
+    print(f"{'throughput':<20}{report.rps:.2f} req/s, {report.output_tokens_per_sec:.2f} tok/s")
+    print("-" * _RULE_WIDTH)
+    print(f"{'metric':<9}{'count':>6}{'mean':>10}{'p50':>10}{'p95':>10}{'p99':>10}{'max':>10}")
+    for name, stats in (
+        ("ttft_ms", report.ttft_ms),
+        ("itl_ms", report.itl_ms),
+        ("e2e_ms", report.e2e_ms),
+    ):
+        print(_format_stats_row(name, stats))
+    if report.errors:
+        print("-" * _RULE_WIDTH)
+        print("errors: " + ", ".join(f"{kind}={count}" for kind, count in report.errors.items()))
+    print("=" * _RULE_WIDTH)
+
+
+# --------------------------------------------------------------------------- compare
+
+
+class _CompareInputError(Exception):
+    """A baseline/candidate report could not be read or parsed (exit code 1)."""
+
+
+def _load_report(path: str) -> BenchmarkReport:
+    report_path = Path(path)
+    try:
+        raw = report_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise _CompareInputError(f"report file not found: {report_path}") from exc
+    except OSError as exc:
+        raise _CompareInputError(f"cannot read report {report_path}: {exc}") from exc
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise _CompareInputError(f"report {report_path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise _CompareInputError(
+            f"report {report_path} must be a JSON object, got {type(data).__name__}"
+        )
+    try:
+        return BenchmarkReport.from_dict(data)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _CompareInputError(
+            f"report {report_path} has a missing or invalid field: {exc!r}"
+        ) from exc
+
+
+def _format_pct(value: float) -> str:
+    if math.isinf(value):
+        return "-inf%" if value < 0 else "+inf%"
+    if value == 0.0:
+        return "+0.00%"
+    return f"{value:+.2f}%"
+
+
+def _format_optional(value: float | None, unit: str) -> str:
+    return "-" if value is None else f"{value:.2f}{unit}"
+
+
+def _print_compare_summary(
+    baseline: BenchmarkReport,
+    candidate: BenchmarkReport,
+    rules: CompareRules,
+    result: CompareResult,
+) -> None:
+    print("=" * _RULE_WIDTH)
+    print(f"{'baseline':<18}{baseline.scenario}  ({baseline.target_url})")
+    print(f"{'candidate':<18}{candidate.scenario}  ({candidate.target_url})")
+    print("-" * _RULE_WIDTH)
+    print(f"{'metric':<18}{'baseline':>12}{'candidate':>12}{'delta':>12}{'limit':>10}")
+    rows = (
+        (
+            "ttft_p95_ms",
+            _format_optional(baseline.ttft_ms.p95 if baseline.ttft_ms else None, ""),
+            _format_optional(candidate.ttft_ms.p95 if candidate.ttft_ms else None, ""),
+            _format_pct(result.deltas[TTFT_P95_KEY]),
+            f"+{rules.max_ttft_p95_pct:.2f}%",
+        ),
+        (
+            "itl_p95_ms",
+            _format_optional(baseline.itl_ms.p95 if baseline.itl_ms else None, ""),
+            _format_optional(candidate.itl_ms.p95 if candidate.itl_ms else None, ""),
+            _format_pct(result.deltas[ITL_P95_KEY]),
+            f"+{rules.max_itl_p95_pct:.2f}%",
+        ),
+        (
+            "throughput_tok_s",
+            f"{baseline.output_tokens_per_sec:.2f}",
+            f"{candidate.output_tokens_per_sec:.2f}",
+            _format_pct(result.deltas[THROUGHPUT_KEY]),
+            f"-{rules.max_throughput_drop_pct:.2f}%",
+        ),
+        (
+            "candidate_error_rate",
+            f"{baseline.error_rate:.4f}",
+            f"{candidate.error_rate:.4f}",
+            f"{result.deltas[ERROR_RATE_KEY]:.4f}",
+            f"<={rules.max_error_rate:.4f}",
+        ),
+    )
+    for label, base_text, cand_text, delta_text, limit_text in rows:
+        print(f"{label:<18}{base_text:>12}{cand_text:>12}{delta_text:>12}{limit_text:>10}")
+    print("-" * _RULE_WIDTH)
+    print("note: a positive delta always means worse; throughput delta is the drop percent")
+    print("-" * _RULE_WIDTH)
+    if result.passed:
+        print("SLO gate: PASS")
+    else:
+        print(f"SLO gate: FAIL ({len(result.failures)} failure(s))")
+        for failure in result.failures:
+            print(f"  - {failure}")
+    print("=" * _RULE_WIDTH)
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    thresholds = (
+        args.max_ttft_p95_pct,
+        args.max_itl_p95_pct,
+        args.max_throughput_drop_pct,
+        args.max_error_rate,
+    )
+    if any(threshold < 0 for threshold in thresholds):
+        return _fail("SLO thresholds must be >= 0")
+
+    rules = CompareRules(
+        max_ttft_p95_pct=args.max_ttft_p95_pct,
+        max_itl_p95_pct=args.max_itl_p95_pct,
+        max_throughput_drop_pct=args.max_throughput_drop_pct,
+        max_error_rate=args.max_error_rate,
+    )
+    try:
+        baseline = _load_report(args.baseline)
+        candidate = _load_report(args.candidate)
+    except _CompareInputError as exc:
+        return _fail(str(exc))
+
+    result = compare_reports(baseline, candidate, rules)
+    _print_compare_summary(baseline, candidate, rules, result)
+    return EXIT_OK if result.passed else EXIT_SLO_REGRESSION
 
 
 if __name__ == "__main__":

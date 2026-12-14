@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,12 +28,43 @@ class Decoder {
   // Feed one arbitrary network chunk; return every `data:` payload that is now complete.
   std::vector<std::string> feed(std::string_view chunk);
 
+  // Zero-copy variant used by the runner's hot path: invoke `on_payload` with a view of
+  // each complete `data:` payload instead of allocating a vector of strings. The view is
+  // valid only for the duration of the callback (the decoder compacts its buffer right
+  // after the last line has been delivered), which is all the SSE consumer needs.
+  template <typename OnPayload>
+  void feed_each(std::string_view chunk, OnPayload&& on_payload) {
+    if (chunk.empty()) {
+      return;
+    }
+    buffer_.append(chunk);
+
+    std::size_t consumed = 0;
+    while (true) {
+      const std::size_t newline = buffer_.find('\n', consumed);
+      if (newline == std::string::npos) {
+        break;
+      }
+      const std::string_view line(buffer_.data() + consumed, newline - consumed);
+      if (const std::optional<std::string_view> payload = data_payload(line)) {
+        on_payload(*payload);
+      }
+      consumed = newline + 1;
+    }
+    if (consumed > 0) {
+      buffer_.erase(0, consumed);
+    }
+  }
+
   // Bytes held back because their line terminator has not arrived yet.
   std::size_t buffered_bytes() const { return buffer_.size(); }
 
   void reset() { buffer_.clear(); }
 
  private:
+  // Payload of a `data:` line, or nullopt for blanks/comments/other fields.
+  static std::optional<std::string_view> data_payload(std::string_view line);
+
   std::string buffer_;
 };
 

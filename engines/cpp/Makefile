@@ -10,7 +10,7 @@ ifeq ($(origin CXX),default)
 CXX := clang++
 endif
 CXXSTD ?= -std=c++20
-COMMON_FLAGS ?= $(CXXSTD) -Wall -Wextra -Wpedantic -Wshadow
+COMMON_FLAGS ?= $(CXXSTD) -Wall -Wextra -Wpedantic -Wshadow -pthread
 RELEASE_FLAGS ?= $(COMMON_FLAGS) -O3 -DNDEBUG
 SANITIZE_FLAGS ?= $(COMMON_FLAGS) -O1 -g -fno-omit-frame-pointer \
                   -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -22,7 +22,7 @@ TESTS := $(BUILD_DIR)/infer-bench-cpp-tests
 
 HEADERS := $(wildcard src/*.hpp)
 CORE_SRC := src/json.cpp src/sse.cpp src/scenario.cpp src/metrics.cpp src/report.cpp \
-            src/url.cpp
+            src/url.cpp src/shard.cpp
 APP_SRC := $(CORE_SRC) src/runner.cpp src/cli.cpp src/main.cpp
 TEST_SRC := $(CORE_SRC) tests/test_main.cpp
 

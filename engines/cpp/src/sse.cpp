@@ -25,9 +25,11 @@ std::string_view trim(std::string_view text) {
   return text.substr(begin, end - begin);
 }
 
+}  // namespace
+
 // Parse one `\n`-terminated SSE line, returning the payload of its `data:` field.
 // Blank separator lines, `:` comment lines and every other field type are ignored.
-std::optional<std::string> parse_line(std::string_view line) {
+std::optional<std::string_view> Decoder::data_payload(std::string_view line) {
   if (!line.empty() && line.back() == '\r') {
     line.remove_suffix(1);
   }
@@ -45,33 +47,12 @@ std::optional<std::string> parse_line(std::string_view line) {
   if (payload.empty()) {
     return std::nullopt;
   }
-  return std::string(payload);
+  return payload;
 }
-
-}  // namespace
 
 std::vector<std::string> Decoder::feed(std::string_view chunk) {
   std::vector<std::string> payloads;
-  if (chunk.empty()) {
-    return payloads;
-  }
-  buffer_.append(chunk);
-
-  std::size_t consumed = 0;
-  while (true) {
-    const std::size_t newline = buffer_.find('\n', consumed);
-    if (newline == std::string::npos) {
-      break;
-    }
-    if (auto payload = parse_line(
-            std::string_view(buffer_).substr(consumed, newline - consumed))) {
-      payloads.push_back(std::move(*payload));
-    }
-    consumed = newline + 1;
-  }
-  if (consumed > 0) {
-    buffer_.erase(0, consumed);
-  }
+  feed_each(chunk, [&payloads](std::string_view payload) { payloads.emplace_back(payload); });
   return payloads;
 }
 

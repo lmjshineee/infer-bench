@@ -16,7 +16,16 @@
 | [V1B-rust-engine.md](V1B-rust-engine.md) | `feat/v1-rust-engine` | v0 已合入 `main` | `done` | `engines/rust` 高性能 Rust CLI，输出同构 JSON 报告 |
 | [V1C-cpp-engine.md](V1C-cpp-engine.md) | `feat/v1-cpp-engine` | v1 已合入 `main` | `done` | `engines/cpp` C++20 + libcurl 高并发引擎 + ASan/UBSan 单测 |
 | [V1D-rust-fast-mock.md](V1D-rust-fast-mock.md) | `feat/v1-rust-mock` | V1B 已合入 `main` | `done` | `infer-bench-rs mock` 高并发 keep-alive SSE 靶机 |
-| [V1E-cpp-multithread.md](V1E-cpp-multithread.md) | `feat/v1-cpp-mt` | V1C + V1D 已合入 `main` | `ready` | Claude Code C++20 多线程优化，挑战 Rust 142k tok/s |
+| [V1E-cpp-multithread.md](V1E-cpp-multithread.md) | `feat/v1-cpp-mt` | V1C + V1D 已合入 `main` | `done` | Claude Code C++20 多线程优化，挑战 Rust 142k tok/s |
+
+## v1 最终成绩单（6000 请求 × 200 并发，Rust 高速靶机，3 轮中位数）
+
+| 选手 | 总耗时 | 首字 P95 / P99 延迟 | 逐字 P95 延迟 | 吞吐 | 峰值内存 |
+|---|---:|---:|---:|---:|---:|
+| Rust 版（`infer-bench-rs`） | 0.681s | 8.43 / 9.63ms | 2.43ms | 142,936 tok/s | 31.2 MB |
+| C++20 多线程（Claude Code） | 0.719s | 8.20 / 8.82ms | 1.76ms | 135,981 tok/s | 22.1 MB |
+| Python 调优版 | 0.875s | 9.86 / 14.99ms | 3.02ms | 128,431 tok/s | 61.5 MB |
+| C++20 单线程（DS 4.1 基线） | 0.985s | 12.22 / 12.92ms | 3.62ms | 98,768 tok/s | 22.0 MB |
 
 ## v1 待定优化备忘
 - `metrics.py` 的 `rps` 口径目前为 `total_requests / duration`（含失败请求），v1 盲赛对比前建议明确或切换为 goodput（`completed_requests / duration`）。

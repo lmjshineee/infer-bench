@@ -1,0 +1,63 @@
+// Incremental Server-Sent-Events decoding for OpenAI-compatible chat completions.
+//
+// TCP gives no framing guarantees: one read may carry several `data:` lines, half a line,
+// or a comment/heartbeat. The decoder therefore buffers raw bytes and only emits a payload
+// once its terminating `\n` has arrived. A trailing line that never got its newline before
+// EOF is deliberately *not* emitted: an unterminated frame is a truncated stream, and the
+// caller must classify it as such instead of parsing a half-written JSON payload.
+//
+// Behaviour is identical to `infer_bench.runner.SSEStreamDecoder`.
+
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "json.hpp"
+
+namespace infer_bench::sse {
+
+// Sentinel payload that terminates a well-formed stream.
+inline constexpr std::string_view kDoneSentinel = "[DONE]";
+
+class Decoder {
+ public:
+  // Feed one arbitrary network chunk; return every `data:` payload that is now complete.
+  std::vector<std::string> feed(std::string_view chunk);
+
+  // Bytes held back because their line terminator has not arrived yet.
+  std::size_t buffered_bytes() const { return buffer_.size(); }
+
+  void reset() { buffer_.clear(); }
+
+ private:
+  std::string buffer_;
+};
+
+// Result of looking for `choices[0].delta.content` in one chunk.
+enum class ContentStatus {
+  // This frame carries a token: `content` is a non-empty string view into the parsed JSON.
+  Token,
+  // This frame carries no token (finish frame, empty delta, usage-only frame).
+  NoToken,
+  // Structurally unexpected payload: the request must be counted as `invalid_payload`.
+  ShapeError,
+};
+
+struct Content {
+  ContentStatus status = ContentStatus::NoToken;
+  std::string_view content;
+
+  bool has_token() const { return status == ContentStatus::Token; }
+};
+
+// Extract the non-empty `choices[0].delta.content` of one parsed chunk.
+//
+// Mirrors `infer_bench.runner._extract_content`: missing or `null` containers mean "no
+// token", while a container of the wrong JSON type is a shape error. The returned view is
+// only valid while the parsed `event` is alive.
+Content extract_content(const json::Value& event);
+
+}  // namespace infer_bench::sse

@@ -1,0 +1,37 @@
+[package]
+name = "infer-bench-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "High-performance OpenAI-compatible SSE load generator (v1 blind-race engine)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "infer_bench_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "infer-bench-rs"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = [
+    "http1",
+    "ring",
+    "tls12",
+    "webpki-tokio",
+] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

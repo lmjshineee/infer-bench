@@ -57,27 +57,40 @@ def aggregate_report(
     Error-isolation hard rule (SPEC §5): only ``ok=True`` records contribute to
     ``ttft_ms`` / ``itl_ms`` / ``e2e_ms`` / ``output_tokens``. Failed records contribute
     exclusively to ``failed_requests``, ``error_rate`` and ``errors[error_type]``, so a
-    partially-streamed failure can never pollute a latency percentile.
+    partially-streamed failure can never pollute a latency percentile. ``rps`` is
+    goodput (``completed_requests / duration_s``), never raw dispatch rate.
     """
     total_requests = len(records)
-    succeeded = [record for record in records if record.ok]
-    failed = [record for record in records if not record.ok]
 
+    # Single pass over the records: no intermediate succeeded/failed lists in the hot path.
+    ttft_values: list[float] = []
+    itl_values: list[float] = []
+    e2e_values: list[float] = []
+    output_tokens = 0
+    completed_requests = 0
     errors: Counter[str] = Counter()
-    for record in failed:
-        errors[record.error_type or UNKNOWN_ERROR_TYPE] += 1
+    for record in records:
+        if not record.ok:
+            errors[record.error_type or UNKNOWN_ERROR_TYPE] += 1
+            continue
+        completed_requests += 1
+        ttft_ms = record.ttft_ms
+        if ttft_ms is not None:
+            ttft_values.append(float(ttft_ms))
+        e2e_ms = record.e2e_ms
+        if e2e_ms is not None:
+            e2e_values.append(float(e2e_ms))
+        for itl in record.itl_ms:
+            itl_values.append(float(itl))
+        output_tokens += record.output_tokens
 
-    ttft_values = [float(record.ttft_ms) for record in succeeded if record.ttft_ms is not None]
-    itl_values = [float(itl) for record in succeeded for itl in record.itl_ms]
-    e2e_values = [float(record.e2e_ms) for record in succeeded if record.e2e_ms is not None]
-    output_tokens = sum(record.output_tokens for record in succeeded)
-
-    completed_requests = len(succeeded)
     failed_requests = total_requests - completed_requests
     duration = max(float(duration_s), 0.0)
     # A zero (or negative) wall-clock duration cannot produce a meaningful rate; report 0
     # instead of raising ZeroDivisionError or inventing an infinite throughput.
-    rps = total_requests / duration if duration > 0.0 else 0.0
+    # V1A: rps is a *goodput* rate -- the same denominator as output_tokens_per_sec -- so a
+    # run that mostly fails cannot advertise inflated throughput.
+    rps = completed_requests / duration if duration > 0.0 else 0.0
     tokens_per_sec = output_tokens / duration if duration > 0.0 else 0.0
 
     return BenchmarkReport(

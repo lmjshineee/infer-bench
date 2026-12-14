@@ -8,10 +8,12 @@
 //! * [`metrics`] -- per-request records, linear-interpolation percentiles, aggregation.
 //! * [`report`] -- the JSON report shape that mirrors `src/infer_bench/schemas.py`.
 //! * [`runner`] -- the concurrent Tokio HTTP client that measures TTFT/ITL/E2E.
-//! * [`cli`] -- the `run` subcommand argument parsing and exit-code contract.
+//! * [`mock`] -- the Tokio/Hyper mock SSE target (`mock` subcommand) with keep-alive.
+//! * [`cli`] -- the `run` / `mock` subcommand argument parsing and exit-code contract.
 
 pub mod cli;
 pub mod metrics;
+pub mod mock;
 pub mod report;
 pub mod runner;
 pub mod scenario;

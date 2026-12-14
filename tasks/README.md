@@ -12,8 +12,10 @@
 
 | 任务单 | 分支名 | 依赖 | 状态 | 核心交付 |
 |---|---|---|---|---|
-| [V1A-python-opt.md](V1A-python-opt.md) | `feat/v1-python-opt` | v0 已合入 `main` | `ready` | 移除连接池暗上限、goodput 口径与热路径优化 |
-| [V1B-rust-engine.md](V1B-rust-engine.md) | `feat/v1-rust-engine` | v0 已合入 `main` | `ready` | `engines/rust` 高性能 Rust CLI，输出同构 JSON 报告 |
+| [V1A-python-opt.md](V1A-python-opt.md) | `feat/v1-python-opt` | v0 已合入 `main` | `done` | 移除连接池暗上限、goodput 口径与热路径优化 |
+| [V1B-rust-engine.md](V1B-rust-engine.md) | `feat/v1-rust-engine` | v0 已合入 `main` | `done` | `engines/rust` 高性能 Rust CLI，输出同构 JSON 报告 |
+| [V1C-cpp-engine.md](V1C-cpp-engine.md) | `feat/v1-cpp-engine` | v1 已合入 `main` | `ready` | `engines/cpp` C++20 + libcurl 高并发引擎 + ASan/UBSan 单测 |
+| [V1D-rust-fast-mock.md](V1D-rust-fast-mock.md) | `feat/v1-rust-mock` | V1B 已合入 `main` | `ready` | `infer-bench-rs mock` 高并发 keep-alive SSE 靶机 |
 
 ## v1 待定优化备忘
 - `metrics.py` 的 `rps` 口径目前为 `total_requests / duration`（含失败请求），v1 盲赛对比前建议明确或切换为 goodput（`completed_requests / duration`）。

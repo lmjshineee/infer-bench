@@ -1,0 +1,10 @@
+name: v1-sustained
+model: mock-llm
+num_requests: 6000
+max_concurrency: 200
+arrival_rate_rps: null
+prompt_chars: 128
+shared_prefix_ratio: 0.5
+max_tokens: 16
+timeout_s: 30.0
+seed: 42

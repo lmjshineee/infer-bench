@@ -95,27 +95,43 @@ async def _run_arena(
     scenario_path: Path,
     rounds: int,
     engine_cmd: list[str],
+    *,
+    ttft_ms: float = 5.0,
+    itl_ms: float = 1.0,
+    target_url: str | None = None,
 ) -> dict[str, Any]:
     scenario = load_scenario(scenario_path)
-    mock_cfg = MockConfig(
-        ttft_ms=5.0,
-        itl_ms=1.0,
-        default_output_tokens=scenario.max_tokens,
-        prefix_cache_ttft_factor=1.0,
-    )
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="infer-bench-arena-") as tmp_dir:
-        async with MockSSEServer(mock_cfg) as server:
+        if target_url is not None:
             for idx in range(rounds):
                 out_path = Path(tmp_dir) / f"round_{idx}.json"
                 res = await _run_one_round(
                     engine_cmd=engine_cmd,
                     scenario_path=scenario_path,
                     expected_requests=scenario.num_requests,
-                    target_url=server.base_url,
+                    target_url=target_url,
                     out_path=out_path,
                 )
                 results.append(res)
+        else:
+            mock_cfg = MockConfig(
+                ttft_ms=ttft_ms,
+                itl_ms=itl_ms,
+                default_output_tokens=scenario.max_tokens,
+                prefix_cache_ttft_factor=1.0,
+            )
+            async with MockSSEServer(mock_cfg) as server:
+                for idx in range(rounds):
+                    out_path = Path(tmp_dir) / f"round_{idx}.json"
+                    res = await _run_one_round(
+                        engine_cmd=engine_cmd,
+                        scenario_path=scenario_path,
+                        expected_requests=scenario.num_requests,
+                        target_url=server.base_url,
+                        out_path=out_path,
+                    )
+                    results.append(res)
 
     measured = results[1:] if rounds >= 2 else results
     rss_values = [r["peak_rss_mb"] for r in measured if r["peak_rss_mb"] is not None]
@@ -146,6 +162,13 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("scenarios/v1_high_conc.yaml"),
         help="scenario YAML path",
     )
+    parser.add_argument("--ttft-ms", type=float, default=5.0, help="mock TTFT in ms")
+    parser.add_argument("--itl-ms", type=float, default=1.0, help="mock ITL in ms")
+    parser.add_argument(
+        "--target-url",
+        default=None,
+        help="external target server base URL (skips in-process Python MockSSEServer)",
+    )
     parser.add_argument("engine_cmd", nargs=argparse.REMAINDER, help="engine command prefix")
     args = parser.parse_args(argv)
 
@@ -157,7 +180,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.rounds <= 0:
         parser.error("--rounds must be >= 1")
 
-    summary = asyncio.run(_run_arena(args.label, args.scenario, args.rounds, cmd))
+    summary = asyncio.run(
+        _run_arena(
+            args.label,
+            args.scenario,
+            args.rounds,
+            cmd,
+            ttft_ms=args.ttft_ms,
+            itl_ms=args.itl_ms,
+            target_url=args.target_url,
+        )
+    )
     rss_str = f"{summary['peak_rss_mb']:.1f}MB" if summary["peak_rss_mb"] is not None else "N/A"
     print(
         f"[ARENA] {summary['label']}: wall={summary['wall_s']:.3f}s | "

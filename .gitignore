@@ -10,3 +10,4 @@ build/
 reports/
 .herdr/
 engines/rust/target/
+engines/cpp/build/

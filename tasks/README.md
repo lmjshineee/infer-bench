@@ -5,5 +5,9 @@
 | 任务单 | 分支名建议 | 依赖 | 状态 | 核心交付 |
 |---|---|---|---|---|
 | [T01-mock-sse-server.md](T01-mock-sse-server.md) | `feat/t01-mock-sse` | 无（已合入 `main`） | `done` | `MockSSEServer`（TTFT/ITL/前缀缓存/故障断连注入） |
-| [T02-load-runner-metrics.md](T02-load-runner-metrics.md) | `feat/t02-runner-metrics` | `T01` 已合入（立即可派） | `ready` | YAML 场景、分位数聚合、并发压测与 SSE 解析 |
-| [T03-cli-regression-gate.md](T03-cli-regression-gate.md) | `feat/t03-cli-compare` | 依赖 `T01` + `T02` 合入 | `pending` | `compare_reports` SLO 门禁与 `cli.py` 三个子命令 |
+| [T02-load-runner-metrics.md](T02-load-runner-metrics.md) | `feat/t02-runner-metrics` | `T01` 已合入（已合入 `main`） | `done` | YAML 场景、分位数聚合、并发压测与 SSE 解析 |
+| [T03-cli-regression-gate.md](T03-cli-regression-gate.md) | `feat/t03-cli-compare` | `T01` + `T02` 已合入（立即可派） | `ready` | `compare_reports` SLO 门禁与 `cli.py` 三个子命令 |
+
+## v1 待定优化备忘
+- `metrics.py` 的 `rps` 口径目前为 `total_requests / duration`（含失败请求），v1 盲赛对比前建议明确或切换为 goodput（`completed_requests / duration`）。
+- `runner.py` 目前使用默认 `aiohttp.ClientSession()`（连接池上限 100），v1 跑 `>100` 并发盲赛时需显式传入 `aiohttp.TCPConnector(limit=0)`，由 `Semaphore` 唯一控制并发。

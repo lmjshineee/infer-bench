@@ -1,8 +1,12 @@
 // curl_multi based asynchronous load runner (SPEC §5 measurement contract).
 //
+// V1E: requests are sharded across worker threads, one independent `curl_multi` event
+// loop per worker (see shard.hpp). The per-worker in-flight quotas sum to
+// `max_concurrency`, so the global concurrency bound is preserved without a shared lock.
+//
 // * `started` is read immediately before the easy handle is handed to curl_multi, and a
-//   handle is only added while fewer than `max_concurrency` transfers are in flight, so
-//   queueing behind the concurrency limit is excluded from every latency sample.
+//   handle is only added while its worker has a free slot, so queueing behind the
+//   concurrency limit is excluded from every latency sample.
 // * TTFT is the first frame with a non-empty `choices[0].delta.content`.
 // * ITL is the gap between two consecutive tokens of the same request.
 // * E2E is the moment the `data: [DONE]` frame arrives.

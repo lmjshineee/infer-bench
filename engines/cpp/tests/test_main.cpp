@@ -5,11 +5,13 @@
 // SSE half/sticky chunk decoding, linear-interpolation percentiles, error isolation,
 // goodput `rps`, and deterministic shared-prefix prompt generation.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,7 @@
 #include "../src/metrics.hpp"
 #include "../src/report.hpp"
 #include "../src/scenario.hpp"
+#include "../src/shard.hpp"
 #include "../src/sse.hpp"
 #include "../src/url.hpp"
 
@@ -201,6 +204,108 @@ void test_extract_content_shapes() {
     CHECK(content.has_token());
     CHECK(content.content == "ab");
   }
+}
+
+// ------------------------------------------------------------------ multithread sharding
+
+void test_shard_plan_partitions_global_concurrency() {
+  // 6000 requests x 200 concurrency split over 8 workers: quotas are balanced and their
+  // sum is exactly the global limit, so no shard can exceed the concurrency contract.
+  const infer_bench::ShardPlan plan = infer_bench::plan_shards(6000, 200, 8);
+  CHECK(plan.workers == 8);
+  CHECK(plan.quotas.size() == 8);
+  long long quota_sum = 0;
+  long long quota_min = plan.quotas.front();
+  long long quota_max = plan.quotas.front();
+  for (const long long quota : plan.quotas) {
+    CHECK(quota >= 1);
+    quota_sum += quota;
+    quota_min = std::min(quota_min, quota);
+    quota_max = std::max(quota_max, quota);
+  }
+  CHECK(quota_sum == 200);
+  CHECK(quota_max - quota_min <= 1);
+
+  // Round-robin ownership covers every request index exactly once.
+  std::vector<int> owners(6000, 0);
+  for (std::size_t worker = 0; worker < plan.workers; ++worker) {
+    const std::size_t local_count = (6000 - worker + plan.workers - 1) / plan.workers;
+    for (std::size_t local = 0; local < local_count; ++local) {
+      const std::size_t index = infer_bench::shard_index(worker, local, plan.workers);
+      CHECK(index < 6000);
+      ++owners[index];
+    }
+  }
+  for (const int count : owners) {
+    CHECK(count == 1);
+  }
+
+  // The worker count is clamped to [1, min(max_concurrency, total_requests)].
+  CHECK(infer_bench::plan_shards(3, 200, 8).workers == 3);
+  CHECK(infer_bench::plan_shards(6000, 2, 8).workers == 2);
+  CHECK(infer_bench::plan_shards(6000, 200, 0).workers == 200);  // auto == ceiling
+  CHECK(infer_bench::plan_shards(6000, 200, -4).workers == 200);
+  CHECK(infer_bench::plan_shards(0, 200, 8).workers == 0);
+  CHECK(infer_bench::plan_shards(10, 0, 8).workers == 0);
+
+  // Sweep: for every shape the quotas stay >= 1 and sum to the global limit.
+  for (long long concurrency = 1; concurrency <= 128; ++concurrency) {
+    for (long long requested = 1; requested <= 16; ++requested) {
+      const infer_bench::ShardPlan swept = infer_bench::plan_shards(1000, concurrency, requested);
+      CHECK(swept.workers >= 1);
+      CHECK(swept.workers <= static_cast<std::size_t>(concurrency));
+      long long sum = 0;
+      for (const long long quota : swept.quotas) {
+        CHECK(quota >= 1);
+        sum += quota;
+      }
+      CHECK(sum == concurrency);
+      CHECK(swept.quotas.size() == swept.workers);
+    }
+  }
+}
+
+void test_concurrent_record_aggregation() {
+  // Mirrors the runner: every worker writes a disjoint set of slots in one shared record
+  // vector, so the single-threaded aggregation must observe each request exactly once
+  // (this is also what the ASan/UBSan build exercises for the threaded aggregation path).
+  constexpr std::size_t kWorkers = 8;
+  constexpr std::size_t kRequests = 4000;
+  std::vector<infer_bench::RequestRecord> records(kRequests);
+  std::vector<std::thread> threads;
+  threads.reserve(kWorkers);
+  for (std::size_t worker = 0; worker < kWorkers; ++worker) {
+    threads.emplace_back([&records, worker]() {
+      const std::size_t local_count = (kRequests - worker + kWorkers - 1) / kWorkers;
+      for (std::size_t local = 0; local < local_count; ++local) {
+        const std::size_t index = infer_bench::shard_index(worker, local, kWorkers);
+        infer_bench::RequestRecord& record = records[index];
+        record.ok = true;
+        record.ttft_ms = static_cast<double>(index % 100) + 1.0;
+        record.itl_ms = {1.0, 2.0};
+        record.e2e_ms = 10.0;
+        record.output_tokens = 3;
+        record.status_code = 200;
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+
+  const infer_bench::BenchmarkReport report =
+      infer_bench::aggregate_report("concurrent", "http://target", records, 2.0);
+  CHECK(report.total_requests == static_cast<long long>(kRequests));
+  CHECK(report.completed_requests == static_cast<long long>(kRequests));
+  CHECK(report.failed_requests == 0);
+  CHECK(report.ttft_ms.has_value());
+  if (report.ttft_ms.has_value()) {
+    CHECK(report.ttft_ms->count == static_cast<long long>(kRequests));
+    CHECK(nearly(report.ttft_ms->min, 1.0));
+    CHECK(nearly(report.ttft_ms->max, 100.0));
+  }
+  // 4000 successes x 3 tokens over 2s.
+  CHECK(nearly(report.output_tokens_per_sec, static_cast<double>(kRequests) * 3.0 / 2.0));
 }
 
 // ------------------------------------------------------------------ percentiles
@@ -615,6 +720,9 @@ int main() {
   test_json_rejects_malformed_documents();
   test_json_duplicate_keys_last_wins();
   test_extract_content_shapes();
+
+  test_shard_plan_partitions_global_concurrency();
+  test_concurrent_record_aggregation();
 
   test_percentile_linear_interpolation();
   test_compute_latency_stats();

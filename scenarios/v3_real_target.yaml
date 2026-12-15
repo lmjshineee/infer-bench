@@ -1,0 +1,15 @@
+name: v3-real-target
+model: mock-llm
+num_requests: 8
+max_concurrency: 4
+arrival_rate_rps: null
+prompt_chars: 128
+shared_prefix_ratio: 0.5
+max_tokens: 8
+timeout_s: 10.0
+seed: 42
+warmup_requests: 2
+include_usage: true
+extra_headers:
+  X-Tenant-Id: bench-v3
+  X-Trace-Tag: real-target

@@ -79,3 +79,38 @@ infer-bench mock [--host 127.0.0.1] [--port 8080] [--ttft-ms 80] [--itl-ms 20] [
 
 ### 7.7 v2 锁定契约
 v2 新增 `EngineInfo`（位于 `src/infer_bench/schemas.py`）与锁定验收测试 `tests/acceptance/test_v2_acceptance.py`。
+
+## 8. v3 路线：真实推理服务适配与混沌抗压
+
+### 8.1 v3 目标
+让 Python / Rust（`infer-bench-rs`）/ C++20（`infer-bench-cpp`）三套引擎完整适配真实 OpenAI-compatible 流式推理服务（vLLM / SGLang / Ollama / 云端 API），并由独立 Red-Team 混沌测试套件进行跨引擎对抗验证。
+
+### 8.2 v3 明确 Non-goals
+- 不修改 `BenchmarkReport` 既有 13 个字段（保持 Python / Rust / C++ 报告完全同构）。
+- 不实现非 OpenAI 协议。
+- 不在客户端静默重试失败请求（`429` / `5xx` / 超时 / 断流均必须显式计数与分类）。
+
+### 8.3 `ScenarioConfig` 向后兼容扩展（3 个可选字段）
+1. `warmup_requests: int = 0`（严格整数且 `>= 0`，拒绝 `bool`）：
+   - 正式计时窗口开始前，先按并发上限 `max_concurrency` 发送 `warmup_requests` 次完整预热请求（遵循 `timeout_s`、`api_key`、`extra_headers`、`include_usage`）。
+   - 预热请求的成败、延迟与错误**完全丢弃**，绝不计入 `total_requests`、`completed_requests`、`failed_requests`、`errors`、`duration_s` 或任何分位数。
+   - 正式压测请求仍严格使用 `generate_prompts(scenario)` 生成的确定性提示词列表。
+2. `include_usage: bool = False`（严格布尔值，拒绝整数或字符串）：
+   - 为 `true` 时，请求 JSON 必须附带 `"stream_options": {"include_usage": true}`；为 `false` 时省略 `stream_options`。
+   - SSE 解析时，若任意有效 JSON 帧包含非 `null` 的顶层 `"usage"` 字段，必须校验其为 JSON 对象（否则判为 `invalid_payload`）；若 `"usage.completion_tokens"` 存在且非 `null`，必须为非负整数（拒绝 `bool`、浮点、负数与字符串，否则判为 `invalid_payload`）。
+   - 仅当请求以 `data: [DONE]` 成功结束且观测到合法 `usage.completion_tokens` 时，取最后一个合法值作为该请求的 `output_tokens`；否则回退为有效 `delta.content` token chunk 数。仅含 `usage` 且 `choices: []` 的帧不得触发 TTFT/ITL 采样。
+3. `extra_headers: dict[str, str] = {}`（YAML 扁平 `string -> string` 映射）：
+   - 键必须为非空字符串、值必须为字符串，且键值均禁止包含 `\r` 或 `\n`。
+   - 附加到每次预热与正式 HTTP 请求；若传入 `--api-key`，则 `Authorization: Bearer <key>` 优先生效（覆盖 `extra_headers` 中大小写任意的 `Authorization`）。
+
+### 8.4 HTTP 错误优先级硬规则
+非 2xx 响应（如 `429`、`500`、`503`）必须直接归类为 `http_<status>`，绝不可因为响应体中包含 `data: [DONE]` 或非法 JSON 而误判为成功或 `invalid_json`。
+
+### 8.5 Red-Team 混沌擂台契约（`scripts/v3_chaos_arena.py`）
+- CLI 契约：`uv run python scripts/v3_chaos_arena.py --engines python,rust,cpp [--json-out <path>]`
+- 至少覆盖 4 类确定性对抗场景：`split_utf8_and_sticky`、`rate_limit_429_storm`、`mid_stream_disconnect_and_malformed`、`warmup_and_headers`。
+- 退出码：`0` 全部选中引擎通过全部不变量；`2` 存在引擎违背不变量；`1` 参数或运行时错误。
+- `--json-out` 输出 JSON 对象，包含 `passed`（`bool`）、`engines`（`list[str]`）及 `scenarios`（每个场景含每个引擎的 `passed: bool` 与 `failures: list[str]`）。
+
+### 8.6 v3 锁定契约
+`src/infer_bench/schemas.py` 与 `tests/acceptance/test_v3_acceptance.py`。

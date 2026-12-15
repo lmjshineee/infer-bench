@@ -43,12 +43,49 @@ def _as_str(key: str, value: Any) -> str:
     return value
 
 
+def _as_bool(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"scenario field '{key}' must be a boolean, got {value!r}")
+    return value
+
+
+def _as_headers(key: str, value: Any) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"scenario field '{key}' must be a mapping, got {value!r}")
+    validated: dict[str, str] = {}
+    for header_name, header_value in value.items():
+        if not isinstance(header_name, str) or not header_name.strip():
+            raise ValueError(
+                f"scenario field '{key}' header name must be a non-empty string, "
+                f"got {header_name!r}"
+            )
+        if not isinstance(header_value, str):
+            raise ValueError(
+                f"scenario field '{key}[{header_name!r}]' must be a string, got {header_value!r}"
+            )
+        if (
+            "\r" in header_name
+            or "\n" in header_name
+            or "\r" in header_value
+            or "\n" in header_value
+        ):
+            raise ValueError(f"scenario field '{key}' must not contain CR or LF characters")
+        validated[header_name] = header_value
+    return validated
+
+
 def _int_field(data: dict[str, Any], key: str, default: int) -> int:
     return default if key not in data else _as_int(key, data[key])
 
 
 def _float_field(data: dict[str, Any], key: str, default: float) -> float:
     return default if key not in data else _as_float(key, data[key])
+
+
+def _bool_field(data: dict[str, Any], key: str, default: bool) -> bool:
+    return default if key not in data else _as_bool(key, data[key])
 
 
 def load_scenario(path: str | Path) -> ScenarioConfig:
@@ -88,6 +125,9 @@ def load_scenario(path: str | Path) -> ScenarioConfig:
         max_tokens=_int_field(raw, "max_tokens", defaults.max_tokens),
         timeout_s=_float_field(raw, "timeout_s", defaults.timeout_s),
         seed=_int_field(raw, "seed", defaults.seed),
+        warmup_requests=_int_field(raw, "warmup_requests", defaults.warmup_requests),
+        include_usage=_bool_field(raw, "include_usage", defaults.include_usage),
+        extra_headers=_as_headers("extra_headers", raw.get("extra_headers")),
     )
     _validate(scenario)
     return scenario
@@ -112,6 +152,11 @@ def _validate(scenario: ScenarioConfig) -> None:
         raise ValueError(
             f"arrival_rate_rps must be > 0 when set, got {scenario.arrival_rate_rps}"
         )
+    if isinstance(scenario.warmup_requests, bool) or scenario.warmup_requests < 0:
+        raise ValueError(f"warmup_requests must be >= 0, got {scenario.warmup_requests}")
+    if not isinstance(scenario.include_usage, bool):
+        raise ValueError(f"include_usage must be a boolean, got {scenario.include_usage!r}")
+    _as_headers("extra_headers", scenario.extra_headers)
 
 
 # --------------------------------------------------------------------------- prompts
@@ -163,4 +208,19 @@ def generate_prompts(scenario: ScenarioConfig) -> list[str]:
             tag = f"u{index:06d}-"
             unique_prefix = tag + _random_text(rng, max(prefix_len - len(tag), 0))
             prompts.append(unique_prefix + _random_text(rng, tail_len))
+    return prompts
+
+
+def generate_warmup_prompts(scenario: ScenarioConfig) -> list[str]:
+    """Build deterministic warmup prompts without altering ``generate_prompts``."""
+    if isinstance(scenario.warmup_requests, bool) or scenario.warmup_requests < 0:
+        raise ValueError(f"warmup_requests must be >= 0, got {scenario.warmup_requests}")
+    if scenario.warmup_requests == 0:
+        return []
+    rng = random.Random(scenario.seed ^ 0x5A5A5A5A)
+    total_chars = max(scenario.prompt_chars, MIN_SHARED_PREFIX_CHARS)
+    prompts: list[str] = []
+    for index in range(scenario.warmup_requests):
+        tag = f"warmup-{index:06d}-"
+        prompts.append(tag + _random_text(rng, max(total_chars - len(tag), 0)))
     return prompts

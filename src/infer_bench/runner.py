@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import aiohttp
 
 from infer_bench.metrics import aggregate_report
-from infer_bench.scenario import generate_prompts
+from infer_bench.scenario import generate_prompts, generate_warmup_prompts
 from infer_bench.schemas import BenchmarkReport, RequestRecord, ScenarioConfig
 
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
@@ -126,13 +127,47 @@ def _extract_content(event: Any) -> str | None:
     return content or None
 
 
-def _request_headers(api_key: str | None) -> dict[str, str]:
+def _extract_usage_completion_tokens(event: Any) -> int | None:
+    """Extract and validate ``usage.completion_tokens`` when present on a chunk."""
+    if not isinstance(event, dict):
+        raise _MalformedChunkError("chunk payload must be a JSON object")
+    usage = event.get("usage")
+    if usage is None:
+        return None
+    if not isinstance(usage, dict):
+        raise _MalformedChunkError("usage must be an object")
+    completion_tokens = usage.get("completion_tokens")
+    if completion_tokens is None:
+        return None
+    if (
+        isinstance(completion_tokens, bool)
+        or not isinstance(completion_tokens, int)
+        or completion_tokens < 0
+    ):
+        raise _MalformedChunkError("usage.completion_tokens must be a non-negative integer")
+    return completion_tokens
+
+
+def _request_headers(
+    api_key: str | None, extra_headers: Mapping[str, str] | None = None
+) -> dict[str, str]:
     """Build the per-run header set once; the returned dict is reused by every request."""
-    headers = {
+    headers: dict[str, str] = {
         "Accept": "text/event-stream",
         "Content-Type": "application/json",
     }
+    if extra_headers:
+        for name, value in extra_headers.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"extra_headers name must be non-empty, got {name!r}")
+            if not isinstance(value, str):
+                raise ValueError(f"extra_headers[{name!r}] must be a string, got {value!r}")
+            if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+                raise ValueError("extra_headers must not contain CR or LF characters")
+            headers[name] = value
     if api_key:
+        for existing_key in [key for key in headers if key.lower() == "authorization"]:
+            del headers[existing_key]
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
@@ -149,6 +184,8 @@ def _request_body(scenario: ScenarioConfig, prompt: str) -> bytes:
         "stream": True,
         "max_tokens": scenario.max_tokens,
     }
+    if scenario.include_usage:
+        payload["stream_options"] = {"include_usage": True}
     return json.dumps(payload, separators=_JSON_SEPARATORS).encode("utf-8")
 
 
@@ -195,6 +232,7 @@ async def _stream_once(
             last_token_at: float | None = None
             itl_ms: list[float] = []
             output_tokens = 0
+            usage_completion_tokens: int | None = None
             done_at: float | None = None
             done_seen = False
 
@@ -212,7 +250,9 @@ async def _stream_once(
                         done_seen = True
                         break
                     try:
-                        content = _extract_content(json.loads(data))
+                        event = json.loads(data)
+                        content = _extract_content(event)
+                        frame_usage = _extract_usage_completion_tokens(event)
                     except json.JSONDecodeError:
                         return RequestRecord(
                             ok=False,
@@ -225,6 +265,8 @@ async def _stream_once(
                             error_type="invalid_payload",
                             status_code=status,
                         )
+                    if frame_usage is not None:
+                        usage_completion_tokens = frame_usage
                     if content is None:
                         continue
                     now = time.perf_counter()
@@ -244,12 +286,15 @@ async def _stream_once(
                     error_type="incomplete_stream",
                     status_code=status,
                 )
+            final_tokens = (
+                usage_completion_tokens if usage_completion_tokens is not None else output_tokens
+            )
             return RequestRecord(
                 ok=True,
                 ttft_ms=(first_token_at - started) * 1000.0 if first_token_at else None,
                 itl_ms=itl_ms,
                 e2e_ms=(done_at - started) * 1000.0,
-                output_tokens=output_tokens,
+                output_tokens=final_tokens,
                 status_code=status,
             )
     except TimeoutError:
@@ -296,21 +341,39 @@ async def run_benchmark(
         # Guarded here too (not just in the YAML loader): run_benchmark is public API and
         # a non-positive rate would make i / arrival_rate -inf/undefined instead of paced.
         raise ValueError(f"arrival_rate_rps must be > 0 when set, got {arrival_rate}")
+    if isinstance(scenario.warmup_requests, bool) or scenario.warmup_requests < 0:
+        raise ValueError(f"warmup_requests must be >= 0, got {scenario.warmup_requests}")
 
     url = target_url.rstrip("/") + CHAT_COMPLETIONS_PATH
     prompts = generate_prompts(scenario)
-    headers = _request_headers(api_key)
+    headers = _request_headers(api_key, scenario.extra_headers)
+    warmup_bodies = [
+        _request_body(scenario, prompt) for prompt in generate_warmup_prompts(scenario)
+    ]
     bodies = [_request_body(scenario, prompt) for prompt in prompts]
     timeout = aiohttp.ClientTimeout(total=scenario.timeout_s)
     semaphore = asyncio.Semaphore(scenario.max_concurrency)
 
-    started = time.perf_counter()
-    tasks: list[asyncio.Task[RequestRecord]] = []
     connector = aiohttp.TCPConnector(
         limit=_CONNECTOR_UNLIMITED,
         limit_per_host=_CONNECTOR_UNLIMITED,
     )
     async with aiohttp.ClientSession(connector=connector) as session:
+        if warmup_bodies:
+            warmup_tasks: list[asyncio.Task[RequestRecord]] = []
+            for index, body in enumerate(warmup_bodies):
+                if index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
+                    await asyncio.sleep(0)
+                warmup_tasks.append(
+                    asyncio.create_task(
+                        _run_guarded(semaphore, session, url, body, headers, timeout)
+                    )
+                )
+            # Warmup responses and latencies are intentionally discarded before `started`.
+            await asyncio.gather(*warmup_tasks)
+
+        started = time.perf_counter()
+        tasks: list[asyncio.Task[RequestRecord]] = []
         for index, body in enumerate(bodies):
             if arrival_rate is not None:
                 # Open-loop pacing: request i is dispatched at i / rps seconds after start.

@@ -36,6 +36,10 @@ markers = [
     "t03: T03 CLI and SLO regression gate acceptance",
     "v2a: V2A multi-engine discovery and dispatcher acceptance",
     "v2b: V2B unified multi-engine CLI acceptance",
+    "v3_py: V3 Python reference real-target features acceptance",
+    "v3_rust: V3A Rust engine real-target features acceptance",
+    "v3_cpp: V3B C++20 engine real-target features acceptance",
+    "v3_chaos: V3C Codex chaos red-team arena acceptance",
 ]
 
 [tool.ruff]

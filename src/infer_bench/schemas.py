@@ -31,6 +31,9 @@ class ScenarioConfig:
     max_tokens: int = 8
     timeout_s: float = 10.0
     seed: int = 42
+    warmup_requests: int = 0
+    include_usage: bool = False
+    extra_headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

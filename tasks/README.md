@@ -33,3 +33,11 @@
 |---|---|---|---|---|
 | [V2A-engine-dispatcher.md](V2A-engine-dispatcher.md) | `feat/v2a-engine-dispatcher` | v1 已合入 `main`（已合入 `main`） | `done` | `engines.py` 多引擎发现、fail-closed 解析与子进程调度 |
 | [V2B-unified-cli.md](V2B-unified-cli.md) | `feat/v2b-unified-cli` | `V2A` 已合入 `main`（已合入 `main`） | `done` | `cli.py` 集成 `engines` 子命令与 `--engine` / `--engine-bin` |
+
+## v3 · 真实推理服务适配与 4-Agent 并行混编
+
+| 任务单 | 负责 Agent | 分支名 | 依赖 | 状态 | 核心交付 |
+|---|---|---|---|---|---|
+| [V3A-rust-real-target.md](V3A-rust-real-target.md) | `pi`（DS 4.1） | `feat/v3-rust-real-target` | v3 契约已上 `main` | `ready` | `engines/rust/` 支持预热、usage、自定义头与 429 分类 |
+| [V3B-cpp-real-target.md](V3B-cpp-real-target.md) | Claude Code | `feat/v3-cpp-real-target` | v3 契约已上 `main` | `ready` | `engines/cpp/` 支持预热、usage、自定义头与非 2xx 优先级修复 |
+| [V3C-codex-chaos-redteam.md](V3C-codex-chaos-redteam.md) | Codex CLI | `feat/v3-chaos-redteam` | v3 契约已上 `main` | `ready` | `scripts/v3_chaos_arena.py` 混沌靶机与跨引擎 Red-Team 擂台 |

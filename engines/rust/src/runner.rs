@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use hyper::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use hyper::{Method, Request, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
@@ -27,8 +27,8 @@ use tokio::sync::Semaphore;
 
 use crate::metrics::{aggregate_report, RequestRecord};
 use crate::report::BenchmarkReport;
-use crate::scenario::{generate_prompts, ScenarioConfig};
-use crate::sse::{extract_content, SseDecoder, DONE_SENTINEL};
+use crate::scenario::{generate_prompts, generate_warmup_prompts, ScenarioConfig};
+use crate::sse::{extract_content, extract_usage_completion_tokens, SseDecoder, DONE_SENTINEL};
 
 /// Path appended to the target base URL.
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -50,6 +50,8 @@ pub enum RunnerError {
     InvalidTarget(String),
     /// `--api-key` cannot be used as an HTTP header value.
     InvalidApiKey(String),
+    /// An `extra_headers` entry is not a valid HTTP header name/value.
+    InvalidHeader(String),
     /// The HTTP client could not be constructed.
     Client(String),
     /// Writing a request body failed.
@@ -62,6 +64,7 @@ impl std::fmt::Display for RunnerError {
             RunnerError::Config(message) => write!(f, "{message}"),
             RunnerError::InvalidTarget(message) => write!(f, "invalid target URL: {message}"),
             RunnerError::InvalidApiKey(message) => write!(f, "invalid api key: {message}"),
+            RunnerError::InvalidHeader(message) => write!(f, "invalid extra header: {message}"),
             RunnerError::Client(message) => write!(f, "cannot build HTTP client: {message}"),
             RunnerError::Body(message) => write!(f, "cannot encode request body: {message}"),
         }
@@ -87,6 +90,8 @@ struct RequestPlan {
     template: Request<()>,
     model_json: String,
     max_tokens_json: String,
+    /// `,"stream_options":{"include_usage":true}` when `include_usage` is set, else empty.
+    stream_options_json: &'static str,
 }
 
 impl RequestPlan {
@@ -95,15 +100,39 @@ impl RequestPlan {
         uri: &Uri,
         api_key: Option<&str>,
     ) -> Result<Self, RunnerError> {
+        // Validate every extra header before building anything: an unusable header must
+        // surface as a config error, never as a per-request failure or a panic.
+        crate::scenario::validate_extra_headers(&scenario.extra_headers)
+            .map_err(|error| RunnerError::Config(error.to_string()))?;
+        let mut extra: Vec<(HeaderName, HeaderValue)> =
+            Vec::with_capacity(scenario.extra_headers.len());
+        for (name, value) in &scenario.extra_headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                RunnerError::InvalidHeader(format!("name {name:?}: {error}"))
+            })?;
+            let header_value = HeaderValue::from_str(value).map_err(|error| {
+                RunnerError::InvalidHeader(format!("value for {name:?}: {error}"))
+            })?;
+            extra.push((header_name, header_value));
+        }
+
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri(uri.clone())
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream");
+        // SPEC §8.3: extra headers apply to every warm-up and measured request, but an
+        // explicit `--api-key` wins over any case variant of `Authorization`.
+        for (name, value) in extra {
+            if api_key.is_some() && name == AUTHORIZATION {
+                continue;
+            }
+            builder = builder.header(name, value);
+        }
         if let Some(api_key) = api_key {
             let value = format!("Bearer {api_key}");
             // Reject a non-header-safe key up front instead of failing every request.
-            hyper::header::HeaderValue::from_str(&value)
+            HeaderValue::from_str(&value)
                 .map_err(|error| RunnerError::InvalidApiKey(error.to_string()))?;
             builder = builder.header(AUTHORIZATION, value);
         }
@@ -116,6 +145,11 @@ impl RequestPlan {
             template,
             model_json,
             max_tokens_json: scenario.max_tokens.to_string(),
+            stream_options_json: if scenario.include_usage {
+                ",\"stream_options\":{\"include_usage\":true}"
+            } else {
+                ""
+            },
         })
     }
 
@@ -127,7 +161,11 @@ impl RequestPlan {
         let prompt_json =
             serde_json::to_string(prompt).map_err(|error| RunnerError::Body(error.to_string()))?;
         let mut body = String::with_capacity(
-            prompt_json.len() + self.model_json.len() + self.max_tokens_json.len() + 64,
+            prompt_json.len()
+                + self.model_json.len()
+                + self.max_tokens_json.len()
+                + self.stream_options_json.len()
+                + 64,
         );
         body.push_str("{\"model\":");
         body.push_str(&self.model_json);
@@ -135,6 +173,7 @@ impl RequestPlan {
         body.push_str(&prompt_json);
         body.push_str("}],\"stream\":true,\"max_tokens\":");
         body.push_str(&self.max_tokens_json);
+        body.push_str(self.stream_options_json);
         body.push('}');
         Ok(Bytes::from(body))
     }
@@ -222,7 +261,33 @@ pub async fn run_benchmark(
     let plan = Arc::new(plan);
     let scenario = Arc::new(scenario.clone());
     let prompts = generate_prompts(&scenario);
+    let warmup_prompts = generate_warmup_prompts(&scenario);
     let semaphore = Arc::new(Semaphore::new(scenario.max_concurrency));
+
+    // SPEC §8.3: every warm-up request runs (bounded by `max_concurrency`) before the
+    // measured clock starts, and its outcome, latency and errors are discarded completely.
+    if !warmup_prompts.is_empty() {
+        let mut warmup_handles = Vec::with_capacity(warmup_prompts.len());
+        for prompt in warmup_prompts {
+            let client = client.clone();
+            let plan = Arc::clone(&plan);
+            let scenario = Arc::clone(&scenario);
+            let semaphore = Arc::clone(&semaphore);
+            warmup_handles.push(tokio::spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    return;
+                };
+                if let Ok(request) = plan.build(&prompt) {
+                    // The record is deliberately dropped: warm-up never enters the report.
+                    let _ = stream_once(&client, request, &scenario).await;
+                }
+            }));
+        }
+        for handle in warmup_handles {
+            // A panicked warm-up task must not poison the benchmark; it is simply ignored.
+            let _ = handle.await;
+        }
+    }
 
     let started = Instant::now();
     let mut handles = Vec::with_capacity(prompts.len());
@@ -343,7 +408,8 @@ async fn drive(
     let mut first_token_at: Option<Instant> = None;
     let mut last_token_at: Option<Instant> = None;
     let mut itl_ms: Vec<f64> = Vec::new();
-    let mut output_tokens: u64 = 0;
+    let mut delta_tokens: u64 = 0;
+    let mut usage_completion_tokens: Option<u64> = None;
     let mut done_at: Option<Instant> = None;
 
     while done_at.is_none() {
@@ -374,15 +440,25 @@ async fn drive(
                 done_at = Some(Instant::now());
                 break;
             }
-            let has_token = match serde_json::from_str::<Value>(&payload) {
-                Ok(value) => match extract_content(&value) {
-                    Ok(content) => content.is_some(),
-                    Err(_) => return RequestRecord::failure("invalid_payload", Some(code)),
-                },
+            let value: Value = match serde_json::from_str(&payload) {
+                Ok(value) => value,
                 Err(_) => return RequestRecord::failure("invalid_json", Some(code)),
             };
+            let has_token = match extract_content(&value) {
+                Ok(content) => content.is_some(),
+                Err(_) => return RequestRecord::failure("invalid_payload", Some(code)),
+            };
+            // SPEC §8.3: `usage` is validated on every valid JSON frame (including
+            // usage-only frames) and the last legal `completion_tokens` wins.
+            let frame_usage = match extract_usage_completion_tokens(&value) {
+                Ok(usage) => usage,
+                Err(_) => return RequestRecord::failure("invalid_payload", Some(code)),
+            };
+            if let Some(tokens) = frame_usage {
+                usage_completion_tokens = Some(tokens);
+            }
             if !has_token {
-                // Finish frame, empty delta or usage-only frame: no token.
+                // Finish frame, empty delta or usage-only frame: no token sample.
                 continue;
             }
             let now = Instant::now();
@@ -392,7 +468,7 @@ async fn drive(
                 itl_ms.push((now - previous).as_secs_f64() * 1000.0);
             }
             last_token_at = Some(now);
-            output_tokens += 1;
+            delta_tokens += 1;
         }
     }
 
@@ -401,6 +477,8 @@ async fn drive(
         return RequestRecord::failure("incomplete_stream", Some(code));
     };
 
+    // SPEC §8.3: a legal `usage.completion_tokens` replaces the delta-chunk count.
+    let output_tokens = usage_completion_tokens.unwrap_or(delta_tokens);
     RequestRecord::success(
         first_token_at.map(|first| (first - started).as_secs_f64() * 1000.0),
         itl_ms,
@@ -480,6 +558,76 @@ mod tests {
         let uri: Uri = "http://127.0.0.1:1/v1/chat/completions".parse().unwrap();
         let error = RequestPlan::new(&scenario, &uri, Some("bad\r\nkey")).unwrap_err();
         assert!(matches!(error, RunnerError::InvalidApiKey(_)), "{error}");
+    }
+
+    #[test]
+    fn include_usage_controls_the_stream_options_field() {
+        let uri: Uri = "http://127.0.0.1:1/v1/chat/completions".parse().unwrap();
+        let mut with_usage = scenario();
+        with_usage.include_usage = true;
+        let plan = RequestPlan::new(&with_usage, &uri, None).unwrap();
+        let value: Value = serde_json::from_slice(&plan.body("hi").unwrap()).unwrap();
+        assert_eq!(value["stream_options"], serde_json::json!({"include_usage": true}));
+
+        let without_usage = scenario();
+        assert!(!without_usage.include_usage);
+        let plan = RequestPlan::new(&without_usage, &uri, None).unwrap();
+        let value: Value = serde_json::from_slice(&plan.body("hi").unwrap()).unwrap();
+        assert!(value.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn extra_headers_are_attached_and_api_key_overrides_authorization() {
+        let uri: Uri = "http://127.0.0.1:1/v1/chat/completions".parse().unwrap();
+        let mut with_headers = scenario();
+        with_headers.extra_headers.insert("X-Tenant-Id".to_owned(), "bench-v3".to_owned());
+        with_headers
+            .extra_headers
+            .insert("aUtHoRiZaTiOn".to_owned(), "Bearer stale".to_owned());
+
+        // Without --api-key the configured Authorization header is kept verbatim.
+        let plan = RequestPlan::new(&with_headers, &uri, None).unwrap();
+        assert_eq!(
+            plan.template.headers().get(AUTHORIZATION).unwrap(),
+            "Bearer stale"
+        );
+        assert_eq!(
+            plan.template.headers().get("x-tenant-id").unwrap(),
+            "bench-v3"
+        );
+
+        // With --api-key it wins regardless of the configured header's casing.
+        let plan = RequestPlan::new(&with_headers, &uri, Some("sk-live")).unwrap();
+        let auth: Vec<&HeaderValue> = plan.template.headers().get_all(AUTHORIZATION).iter().collect();
+        assert_eq!(auth.len(), 1, "expected exactly one Authorization header");
+        assert_eq!(auth[0], "Bearer sk-live");
+        assert_eq!(
+            plan.template.headers().get("x-tenant-id").unwrap(),
+            "bench-v3"
+        );
+    }
+
+    #[test]
+    fn invalid_extra_headers_are_rejected_at_plan_time() {
+        let uri: Uri = "http://127.0.0.1:1/v1/chat/completions".parse().unwrap();
+        let mut bad_name = scenario();
+        bad_name.extra_headers.insert("X Bad Name".to_owned(), "v".to_owned());
+        let error = RequestPlan::new(&bad_name, &uri, None).unwrap_err();
+        assert!(matches!(error, RunnerError::InvalidHeader(_)), "{error}");
+
+        let mut bad_crlf = scenario();
+        bad_crlf
+            .extra_headers
+            .insert("X-Test".to_owned(), "v\r\nX-Injected: 1".to_owned());
+        let error = RequestPlan::new(&bad_crlf, &uri, None).unwrap_err();
+        assert!(matches!(error, RunnerError::Config(_)), "{error}");
+
+        let mut junk_value = scenario();
+        junk_value
+            .extra_headers
+            .insert("X-Test".to_owned(), "bad\u{7f}value".to_owned());
+        let error = RequestPlan::new(&junk_value, &uri, None).unwrap_err();
+        assert!(matches!(error, RunnerError::InvalidHeader(_)), "{error}");
     }
 
     #[test]

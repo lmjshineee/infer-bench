@@ -141,3 +141,43 @@ class CompareResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(slots=True)
+class EngineInfo:
+    name: str
+    available: bool
+    executable: str | None = None
+    modes: tuple[str, ...] = ("run",)
+    source: str | None = None
+    build_hint: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "available": self.available,
+            "executable": self.executable,
+            "modes": list(self.modes),
+            "source": self.source,
+            "build_hint": self.build_hint,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EngineInfo:
+        available = data["available"]
+        if not isinstance(available, bool):
+            raise ValueError(f"EngineInfo.available must be a bool, got {available!r}")
+        modes_raw = data.get("modes", ("run",))
+        if not isinstance(modes_raw, list | tuple):
+            raise ValueError(f"EngineInfo.modes must be a list or tuple, got {modes_raw!r}")
+        executable_raw = data.get("executable")
+        source_raw = data.get("source")
+        build_hint_raw = data.get("build_hint")
+        return cls(
+            name=str(data["name"]),
+            available=available,
+            executable=str(executable_raw) if executable_raw is not None else None,
+            modes=tuple(str(item) for item in modes_raw),
+            source=str(source_raw) if source_raw is not None else None,
+            build_hint=str(build_hint_raw) if build_hint_raw is not None else None,
+        )

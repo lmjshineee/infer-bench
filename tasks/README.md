@@ -27,6 +27,9 @@
 | Python 调优版 | 0.875s | 9.86 / 14.99ms | 3.02ms | 128,431 tok/s | 61.5 MB |
 | C++20 单线程（DS 4.1 基线） | 0.985s | 12.22 / 12.92ms | 3.62ms | 98,768 tok/s | 22.0 MB |
 
-## v1 待定优化备忘
-- `metrics.py` 的 `rps` 口径目前为 `total_requests / duration`（含失败请求），v1 盲赛对比前建议明确或切换为 goodput（`completed_requests / duration`）。
-- `runner.py` 目前使用默认 `aiohttp.ClientSession()`（连接池上限 100），v1 跑 `>100` 并发盲赛时需显式传入 `aiohttp.TCPConnector(limit=0)`，由 `Semaphore` 唯一控制并发。
+## v2 · 统一多引擎 CLI 集成
+
+| 任务单 | 分支名 | 依赖 | 状态 | 核心交付 |
+|---|---|---|---|---|
+| [V2A-engine-dispatcher.md](V2A-engine-dispatcher.md) | `feat/v2a-engine-dispatcher` | v1 已合入 `main` | `ready` | `engines.py` 多引擎发现、fail-closed 解析与子进程调度 |
+| [V2B-unified-cli.md](V2B-unified-cli.md) | `feat/v2b-unified-cli` | `V2A` 合入 `main` | `blocked by V2A` | `cli.py` 集成 `engines` 子命令与 `--engine` / `--engine-bin` |

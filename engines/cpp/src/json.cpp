@@ -319,6 +319,7 @@ class Parser {
 
   bool parse_number(Value& out) {
     const std::size_t start = pos_;
+    bool is_integer = true;
     if (peek() == '-') {
       ++pos_;
     }
@@ -334,6 +335,7 @@ class Parser {
       }
     }
     if (peek() == '.') {
+      is_integer = false;
       ++pos_;
       if (eof() || !is_digit(peek())) {
         error_message_ = "invalid number: expected digit after '.'";
@@ -344,6 +346,7 @@ class Parser {
       }
     }
     if (peek() == 'e' || peek() == 'E') {
+      is_integer = false;
       ++pos_;
       if (peek() == '+' || peek() == '-') {
         ++pos_;
@@ -360,6 +363,7 @@ class Parser {
     // strtod cannot over-read it (and the process never installs a non-C locale).
     const std::string literal(text_.substr(start, pos_ - start));
     out.type_ = Type::Number;
+    out.integer_ = is_integer;
     out.number_ = std::strtod(literal.c_str(), nullptr);
     return true;
   }

@@ -707,6 +707,194 @@ void test_chat_completions_url_join() {
         "http://127.0.0.1:8080/v1/chat/completions");
 }
 
+// ------------------------------------------------------------------ v3 scenario + usage
+
+void test_scenario_v3_defaults_and_mapping() {
+  infer_bench::ScenarioError error;
+  const auto defaults = infer_bench::parse_scenario("name: v3\n", &error);
+  CHECK(defaults.has_value());
+  if (defaults.has_value()) {
+    CHECK(defaults->warmup_requests == 0);
+    CHECK(!defaults->include_usage);
+    CHECK(defaults->extra_headers.empty());
+  }
+
+  const auto scenario = infer_bench::parse_scenario(
+      "name: v3-real-target\n"
+      "num_requests: 8\n"
+      "max_concurrency: 4\n"
+      "warmup_requests: 2\n"
+      "include_usage: true\n"
+      "extra_headers:\n"
+      "  X-Tenant-Id: bench-v3\n"
+      "  X-Trace-Tag: real-target\n",
+      &error);
+  CHECK(scenario.has_value());
+  if (scenario.has_value()) {
+    CHECK(scenario->warmup_requests == 2);
+    CHECK(scenario->include_usage);
+    CHECK(scenario->extra_headers.size() == 2);
+    CHECK(scenario->extra_headers.at("X-Tenant-Id") == "bench-v3");
+    CHECK(scenario->extra_headers.at("X-Trace-Tag") == "real-target");
+  }
+
+  const auto quoted = infer_bench::parse_scenario(
+      "name: quoted-headers\n"
+      "extra_headers:\n"
+      "  X-A: \"quoted value\"\n"
+      "  'X-B': 'single value'\n"
+      "  X-C: plain-value # trailing comment\n"
+      "  X-Empty: \"\"\n"
+      "\n"
+      "  # comment inside the mapping\n",
+      &error);
+  CHECK(quoted.has_value());
+  if (quoted.has_value()) {
+    CHECK(quoted->extra_headers.at("X-A") == "quoted value");
+    CHECK(quoted->extra_headers.at("X-B") == "single value");
+    CHECK(quoted->extra_headers.at("X-C") == "plain-value");
+    CHECK(quoted->extra_headers.at("X-Empty").empty());
+  }
+
+  const auto four_space = infer_bench::parse_scenario(
+      "name: four-space-indent\n"
+      "extra_headers:\n"
+      "    X-Four-A: alpha\n"
+      "    X-Four-B: \"beta\"\n",
+      &error);
+  CHECK(four_space.has_value());
+  if (four_space.has_value()) {
+    CHECK(four_space->extra_headers.size() == 2);
+    CHECK(four_space->extra_headers.at("X-Four-A") == "alpha");
+    CHECK(four_space->extra_headers.at("X-Four-B") == "beta");
+  }
+
+  const char* empty_forms[] = {
+      "name: inline\nextra_headers: {}\n",
+      "name: explicit-null\nextra_headers: null\n",
+      "name: tilde\nextra_headers: ~\n",
+      "name: empty\nextra_headers:\n",
+      "name: comment\nextra_headers: {} # empty\n",
+  };
+  for (const char* document : empty_forms) {
+    const auto parsed = infer_bench::parse_scenario(document, &error);
+    CHECK(parsed.has_value());
+    if (parsed.has_value()) {
+      CHECK(parsed->extra_headers.empty());
+    }
+  }
+}
+
+void test_scenario_v3_rejects_bad_input() {
+  infer_bench::ScenarioError error;
+  const char* invalid[] = {
+      "name: x\nwarmup_requests: -1\n",
+      "name: x\nwarmup_requests: true\n",
+      "name: x\nwarmup_requests: 1.5\n",
+      "name: x\nwarmup_requests: nope\n",
+      "name: x\ninclude_usage: \"true\"\n",
+      "name: x\ninclude_usage: 1\n",
+      "name: x\ninclude_usage: yes\n",
+      "name: x\ninclude_usage:\n",
+      "name: x\nextra_headers: [\"bad\"]\n",
+      "name: x\nextra_headers: {X: y}\n",
+      "name: x\nextra_headers:\n  \"\": val\n",
+      "name: x\nextra_headers:\n  X-Num: 123\n",
+      "name: x\nextra_headers:\n  X-Flag: true\n",
+      "name: x\nextra_headers:\n  \"X-Bad\\r\": ok\n",
+      "name: x\nextra_headers:\n  X-Bad: \"line1\\nline2\"\n",
+      "name: x\nextra_headers:\n  X-Empty:\n",
+      "name: x\nextra_headers:\n  X-A: v\n    X-B: w\n",
+      "name: x\nextra_headers:\n    X-A: v\n  X-B: w\n",
+      "name: x\nextra_headers:\n\tX-Tab: v\n",
+      "name: x\nextra_headers:\n    X-A: v\n\tX-B: w\n",
+      "name: x\nextra_headers: null\n  X-Child: v\n",
+      "name: x\nextra_headers: {}\n  X-Child: v\n",
+      "name: x\nother:\n  k: v\n",
+  };
+  for (const char* text : invalid) {
+    const auto scenario = infer_bench::parse_scenario(text, &error);
+    CHECK(!scenario.has_value());
+    CHECK(!error.message.empty());
+  }
+}
+
+void test_generate_warmup_prompts() {
+  infer_bench::ScenarioConfig scenario;
+  scenario.num_requests = 4;
+  scenario.prompt_chars = 128;
+  scenario.shared_prefix_ratio = 0.5;
+  scenario.seed = 99;
+
+  const std::vector<std::string> measured_before = infer_bench::generate_prompts(scenario);
+  CHECK(infer_bench::generate_warmup_prompts(scenario).empty());
+
+  scenario.warmup_requests = 3;
+  const std::vector<std::string> first = infer_bench::generate_warmup_prompts(scenario);
+  const std::vector<std::string> second = infer_bench::generate_warmup_prompts(scenario);
+  CHECK(first.size() == 3);
+  CHECK(first == second);
+  for (const std::string& prompt : first) {
+    CHECK(prompt.rfind("warmup-", 0) == 0);
+  }
+  CHECK(infer_bench::generate_prompts(scenario) == measured_before);
+
+  scenario.seed = 100;
+  CHECK(infer_bench::generate_warmup_prompts(scenario) != first);
+
+  scenario.seed = 99;
+  scenario.prompt_chars = 10;  // below the 64-character minimum
+  const std::vector<std::string> short_prompts = infer_bench::generate_warmup_prompts(scenario);
+  CHECK(short_prompts.size() == 3);
+  for (const std::string& prompt : short_prompts) {
+    CHECK(prompt.size() == infer_bench::kMinSharedPrefixChars);
+  }
+}
+
+void test_extract_usage_validation() {
+  using infer_bench::sse::Usage;
+  using infer_bench::sse::UsageStatus;
+  const auto usage_of = [](const char* document) {
+    const auto value = infer_bench::json::parse(document);
+    if (!value.has_value()) {
+      Usage invalid;
+      invalid.status = UsageStatus::Invalid;
+      return invalid;
+    }
+    return infer_bench::sse::extract_usage(*value);
+  };
+
+  CHECK(usage_of("{\"choices\":[]}").status == UsageStatus::NotPresent);
+  CHECK(usage_of("{\"usage\":null}").status == UsageStatus::NotPresent);
+  CHECK(usage_of("{\"usage\":{}}").status == UsageStatus::NotPresent);
+  CHECK(usage_of("{\"usage\":{\"completion_tokens\":null}}").status == UsageStatus::NotPresent);
+
+  const Usage zero = usage_of("{\"usage\":{\"completion_tokens\":0}}");
+  CHECK(zero.status == UsageStatus::ValidTokens);
+  CHECK(zero.completion_tokens == 0);
+  const Usage value = usage_of("{\"choices\":[],\"usage\":{\"prompt_tokens\":12,"
+                               "\"completion_tokens\":42,\"total_tokens\":54}}");
+  CHECK(value.status == UsageStatus::ValidTokens);
+  CHECK(value.completion_tokens == 42);
+
+  const char* invalid[] = {
+      "{\"usage\":\"bad\"}",
+      "{\"usage\":[]}",
+      "{\"usage\":{\"completion_tokens\":true}}",
+      "{\"usage\":{\"completion_tokens\":3.5}}",
+      "{\"usage\":{\"completion_tokens\":3.0}}",
+      "{\"usage\":{\"completion_tokens\":1e2}}",
+      "{\"usage\":{\"completion_tokens\":\"10\"}}",
+      "{\"usage\":{\"completion_tokens\":-1}}",
+      "{\"usage\":{\"completion_tokens\":99999999999999999999}}",
+  };
+  for (const char* document : invalid) {
+    CHECK(usage_of(document).status == UsageStatus::Invalid);
+  }
+  CHECK(usage_of("{\"choices\":[{\"delta\":{\"content\":\"tok\"}}]}").status ==
+        UsageStatus::NotPresent);
+}
+
 }  // namespace
 
 int main() {
@@ -740,6 +928,11 @@ int main() {
   test_report_json_shape();
   test_json_number_formatting();
   test_chat_completions_url_join();
+
+  test_scenario_v3_defaults_and_mapping();
+  test_scenario_v3_rejects_bad_input();
+  test_generate_warmup_prompts();
+  test_extract_usage_validation();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

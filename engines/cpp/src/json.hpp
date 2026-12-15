@@ -29,6 +29,8 @@ class Value {
   bool is_array() const { return type_ == Type::Array; }
   bool is_string() const { return type_ == Type::String; }
   bool is_number() const { return type_ == Type::Number; }
+  // True for a JSON number written without a fraction or exponent (Python `int`).
+  bool is_integer() const { return type_ == Type::Number && integer_; }
 
   bool as_bool() const { return boolean_; }
   double as_number() const { return number_; }
@@ -47,6 +49,7 @@ class Value {
   Type type_ = Type::Null;
   bool boolean_ = false;
   double number_ = 0.0;
+  bool integer_ = false;
   std::string string_;
   std::vector<Value> elements_;
   std::vector<std::pair<std::string, Value>> members_;

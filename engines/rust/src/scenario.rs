@@ -12,6 +12,7 @@
 //! `ceil(num_requests * shared_prefix_ratio)` prompts start with one identical block of at
 //! least [`MIN_SHARED_PREFIX_CHARS`] characters so a prefix-cache mock can hit on it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -35,6 +36,9 @@ const KNOWN_FIELDS: &[&str] = &[
     "max_tokens",
     "timeout_s",
     "seed",
+    "warmup_requests",
+    "include_usage",
+    "extra_headers",
 ];
 
 /// Mirrors `ScenarioConfig` in `src/infer_bench/schemas.py`.
@@ -50,6 +54,9 @@ pub struct ScenarioConfig {
     pub max_tokens: u32,
     pub timeout_s: f64,
     pub seed: u64,
+    pub warmup_requests: usize,
+    pub include_usage: bool,
+    pub extra_headers: BTreeMap<String, String>,
 }
 
 impl Default for ScenarioConfig {
@@ -65,6 +72,9 @@ impl Default for ScenarioConfig {
             max_tokens: 8,
             timeout_s: 10.0,
             seed: 42,
+            warmup_requests: 0,
+            include_usage: false,
+            extra_headers: BTreeMap::new(),
         }
     }
 }
@@ -185,6 +195,10 @@ fn scenario_from_mapping(mapping: &Mapping) -> Result<ScenarioConfig, ScenarioEr
         )?,
         timeout_s: optional_float(mapping, "timeout_s")?.unwrap_or(defaults.timeout_s),
         seed: optional_int(mapping, "seed")?.unwrap_or(defaults.seed as i64) as u64,
+        warmup_requests: optional_non_negative_usize(mapping, "warmup_requests")?
+            .unwrap_or(defaults.warmup_requests),
+        include_usage: optional_bool(mapping, "include_usage")?.unwrap_or(defaults.include_usage),
+        extra_headers: optional_headers(mapping, "extra_headers")?,
     };
     validate(&scenario)?;
     Ok(scenario)
@@ -232,6 +246,30 @@ fn validate(scenario: &ScenarioConfig) -> Result<(), ScenarioError> {
             )));
         }
     }
+    // `warmup_requests` is a `usize` (non-negative by construction) and `include_usage` is a
+    // `bool`; only `extra_headers` still needs re-checking because `ScenarioConfig` is a
+    // public struct that callers may build without going through the YAML loader.
+    validate_extra_headers(&scenario.extra_headers)?;
+    Ok(())
+}
+
+/// Validate `extra_headers` independently of the YAML loader (also used by the runner).
+///
+/// Header names must be non-empty and non-whitespace; neither name nor value may contain
+/// CR or LF (header injection).
+pub fn validate_extra_headers(headers: &BTreeMap<String, String>) -> Result<(), ScenarioError> {
+    for (name, value) in headers {
+        if name.trim().is_empty() {
+            return Err(ScenarioError::Invalid(
+                "extra_headers header name must be a non-empty string".to_owned(),
+            ));
+        }
+        if name.contains('\r') || name.contains('\n') || value.contains('\r') || value.contains('\n') {
+            return Err(ScenarioError::Invalid(
+                "extra_headers must not contain CR or LF characters".to_owned(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -276,6 +314,90 @@ fn optional_positive_usize(mapping: &Mapping, key: &str) -> Result<Option<usize>
             "scenario field '{key}' must be > 0, got {value}"
         ))),
     }
+}
+
+/// Parse an integer field that must be `>= 0` (rejects bool, float and negative values).
+fn optional_non_negative_usize(
+    mapping: &Mapping,
+    key: &str,
+) -> Result<Option<usize>, ScenarioError> {
+    match mapping.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(value) if value >= 0 => usize::try_from(value).map(Some).map_err(|_| {
+                ScenarioError::Invalid(format!(
+                    "scenario field '{key}' is out of range, got {value}"
+                ))
+            }),
+            Some(value) => Err(ScenarioError::Invalid(format!(
+                "scenario field '{key}' must be >= 0, got {value}"
+            ))),
+            None => Err(ScenarioError::Invalid(format!(
+                "scenario field '{key}' must be an integer, got {number:?}"
+            ))),
+        },
+        Some(other) => Err(ScenarioError::Invalid(format!(
+            "scenario field '{key}' must be an integer, got {other:?}"
+        ))),
+    }
+}
+
+/// Parse a strictly boolean field (YAML `true` / `false` only; strings and ints fail).
+fn optional_bool(mapping: &Mapping, key: &str) -> Result<Option<bool>, ScenarioError> {
+    match mapping.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(other) => Err(ScenarioError::Invalid(format!(
+            "scenario field '{key}' must be a boolean, got {other:?}"
+        ))),
+    }
+}
+
+/// Parse the flat `string -> string` `extra_headers` mapping (`null` means empty).
+fn optional_headers(
+    mapping: &Mapping,
+    key: &str,
+) -> Result<BTreeMap<String, String>, ScenarioError> {
+    let Some(value) = mapping.get(key) else {
+        return Ok(BTreeMap::new());
+    };
+    if value.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let Value::Mapping(raw) = value else {
+        return Err(ScenarioError::Invalid(format!(
+            "scenario field '{key}' must be a mapping, got {value:?}"
+        )));
+    };
+    let mut headers = BTreeMap::new();
+    for (raw_name, raw_value) in raw {
+        let Value::String(name) = raw_name else {
+            return Err(ScenarioError::Invalid(format!(
+                "scenario field '{key}' header name must be a non-empty string, got {raw_name:?}"
+            )));
+        };
+        if name.trim().is_empty() {
+            return Err(ScenarioError::Invalid(format!(
+                "scenario field '{key}' header name must be a non-empty string, got {name:?}"
+            )));
+        }
+        let Value::String(header_value) = raw_value else {
+            return Err(ScenarioError::Invalid(format!(
+                "scenario field '{key}[{name:?}]' must be a string, got {raw_value:?}"
+            )));
+        };
+        if name.contains('\r')
+            || name.contains('\n')
+            || header_value.contains('\r')
+            || header_value.contains('\n')
+        {
+            return Err(ScenarioError::Invalid(format!(
+                "scenario field '{key}' must not contain CR or LF characters"
+            )));
+        }
+        headers.insert(name.clone(), header_value.clone());
+    }
+    Ok(headers)
 }
 
 fn optional_float(mapping: &Mapping, key: &str) -> Result<Option<f64>, ScenarioError> {
@@ -378,6 +500,29 @@ pub fn generate_prompts(scenario: &ScenarioConfig) -> Vec<String> {
     prompts
 }
 
+/// Build `warmup_requests` deterministic warm-up prompts from an independent seed.
+///
+/// The seed is derived as `seed ^ 0x5A5A5A5A` and every prompt starts with a
+/// `"warmup-000000-"`-style tag, so warm-up traffic can never be confused with (or
+/// mutate the PRNG stream of) the measured prompts produced by [`generate_prompts`].
+pub fn generate_warmup_prompts(scenario: &ScenarioConfig) -> Vec<String> {
+    if scenario.warmup_requests == 0 {
+        return Vec::new();
+    }
+    let mut rng = SplitMix64(scenario.seed ^ 0x5A5A_5A5A);
+    let total_chars = scenario.prompt_chars.max(MIN_SHARED_PREFIX_CHARS);
+    let mut prompts = Vec::with_capacity(scenario.warmup_requests);
+    for index in 0..scenario.warmup_requests {
+        let tag = format!("warmup-{index:06}-");
+        let mut prompt = String::with_capacity(total_chars);
+        prompt.push_str(&tag);
+        push_random_text(&mut rng, total_chars.saturating_sub(tag.len()), &mut prompt);
+        debug_assert_eq!(prompt.len(), total_chars);
+        prompts.push(prompt);
+    }
+    prompts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +544,93 @@ mod tests {
         assert_eq!(scenario.max_tokens, 8);
         assert_eq!(scenario.timeout_s, 10.0);
         assert_eq!(scenario.seed, 42);
+        assert_eq!(scenario.warmup_requests, 0);
+        assert!(!scenario.include_usage);
+        assert!(scenario.extra_headers.is_empty());
+    }
+
+    #[test]
+    fn v3_fields_parse_and_default_to_the_python_values() {
+        let scenario = parse(
+            "name: v3\nwarmup_requests: 3\ninclude_usage: true\nextra_headers:\n  X-Tenant-Id: bench-v3\n  X-Trace-Tag: real-target\n",
+        )
+        .unwrap();
+        assert_eq!(scenario.warmup_requests, 3);
+        assert!(scenario.include_usage);
+        assert_eq!(
+            scenario.extra_headers,
+            BTreeMap::from([
+                ("X-Tenant-Id".to_owned(), "bench-v3".to_owned()),
+                ("X-Trace-Tag".to_owned(), "real-target".to_owned()),
+            ])
+        );
+        // `warmup_requests: 0` is explicitly allowed and `extra_headers: null` is empty.
+        let zero = parse("name: v3\nwarmup_requests: 0\nextra_headers: null\n").unwrap();
+        assert_eq!(zero.warmup_requests, 0);
+        assert!(zero.extra_headers.is_empty());
+        let empty = parse("name: v3\nextra_headers: {}\n").unwrap();
+        assert!(empty.extra_headers.is_empty());
+    }
+
+    #[test]
+    fn v3_field_types_are_strict() {
+        for bad in [
+            "name: x\nwarmup_requests: -1\n",
+            "name: x\nwarmup_requests: true\n",
+            "name: x\nwarmup_requests: 1.5\n",
+            "name: x\nwarmup_requests: \"2\"\n",
+            "name: x\nwarmup_requests: null\n",
+        ] {
+            assert!(parse(bad).is_err(), "should be rejected: {bad:?}");
+        }
+        for bad in [
+            "name: x\ninclude_usage: \"yes\"\n",
+            "name: x\ninclude_usage: 1\n",
+            "name: x\ninclude_usage: 0\n",
+            "name: x\ninclude_usage: null\n",
+        ] {
+            assert!(parse(bad).is_err(), "should be rejected: {bad:?}");
+        }
+        assert!(!parse("name: x\ninclude_usage: false\n").unwrap().include_usage);
+    }
+
+    #[test]
+    fn extra_headers_validation_matches_the_python_contract() {
+        for bad in [
+            "name: x\nextra_headers: [a, b]\n",
+            "name: x\nextra_headers: nope\n",
+            "name: x\nextra_headers:\n  \"\": v\n",
+            "name: x\nextra_headers:\n  \"   \": v\n",
+            "name: x\nextra_headers:\n  X-Num: 7\n",
+            "name: x\nextra_headers:\n  X-Bool: true\n",
+            "name: x\nextra_headers:\n  X-Null: null\n",
+            "name: x\nextra_headers:\n  \"X-Bad\\r\\nInjected\": v\n",
+            "name: x\nextra_headers:\n  X-Bad: \"v\\nnext\"\n",
+        ] {
+            assert!(parse(bad).is_err(), "should be rejected: {bad:?}");
+        }
+        // Empty header values are strings and therefore legal.
+        let empty_value = parse("name: x\nextra_headers:\n  X-Empty: \"\"\n").unwrap();
+        assert_eq!(empty_value.extra_headers.get("X-Empty"), Some(&String::new()));
+    }
+
+    #[test]
+    fn warmup_prompts_do_not_disturb_measured_prompts() {
+        let mut scenario = parse(
+            "name: x\nnum_requests: 6\nwarmup_requests: 4\nprompt_chars: 96\nseed: 7\n",
+        )
+        .unwrap();
+        let measured_before = generate_prompts(&scenario);
+        let warmup = generate_warmup_prompts(&scenario);
+        assert_eq!(warmup.len(), 4);
+        assert_eq!(warmup, generate_warmup_prompts(&scenario));
+        for (index, prompt) in warmup.iter().enumerate() {
+            assert_eq!(prompt.len(), 96);
+            assert!(prompt.starts_with(&format!("warmup-{index:06}-")));
+        }
+        assert_eq!(generate_prompts(&scenario), measured_before);
+        scenario.warmup_requests = 0;
+        assert!(generate_warmup_prompts(&scenario).is_empty());
     }
 
     #[test]

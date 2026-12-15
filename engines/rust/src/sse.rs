@@ -140,6 +140,39 @@ pub fn extract_content(event: &Value) -> Result<Option<&str>, PayloadShapeError>
     Ok(Some(content.as_str()))
 }
 
+/// Extract and validate `usage.completion_tokens` from one chunk.
+///
+/// * `Ok(None)` -- no `usage` field, `usage: null`, or `completion_tokens` absent/null.
+/// * `Ok(Some(n))` -- a valid non-negative integer token count.
+/// * `Err(PayloadShapeError)` -- `usage` is not a JSON object, or `completion_tokens` is a
+///   bool/float/negative/string, so the request must be reported as `invalid_payload`.
+pub fn extract_usage_completion_tokens(event: &Value) -> Result<Option<u64>, PayloadShapeError> {
+    let Value::Object(object) = event else {
+        return Err(PayloadShapeError);
+    };
+    let Some(usage) = object.get("usage") else {
+        return Ok(None);
+    };
+    if usage.is_null() {
+        return Ok(None);
+    }
+    let Value::Object(usage) = usage else {
+        return Err(PayloadShapeError);
+    };
+    let Some(completion_tokens) = usage.get("completion_tokens") else {
+        return Ok(None);
+    };
+    if completion_tokens.is_null() {
+        return Ok(None);
+    }
+    // `as_u64` is `None` for floats (even `10.0`), negatives and everything non-numeric,
+    // so a single check rejects every shape the contract forbids.
+    match completion_tokens.as_u64() {
+        Some(value) => Ok(Some(value)),
+        None => Err(PayloadShapeError),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +295,53 @@ mod tests {
                 "payload: {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn usage_completion_tokens_contract() {
+        let valid = [
+            (r#"{"choices":[],"usage":{"completion_tokens":10}}"#, Some(10)),
+            (r#"{"usage":{"completion_tokens":0}}"#, Some(0)),
+            (r#"{"usage":{"prompt_tokens":5}}"#, None),
+            (r#"{"usage":{"completion_tokens":null}}"#, None),
+            (r#"{"usage":null}"#, None),
+            (r#"{"choices":[]}"#, None),
+        ];
+        for (payload, expected) in valid {
+            let value: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(
+                extract_usage_completion_tokens(&value),
+                Ok(expected),
+                "payload: {payload}"
+            );
+        }
+
+        for malformed in [
+            r#"[]"#,
+            r#"{"usage":3}"#,
+            r#"{"usage":"nope"}"#,
+            r#"{"usage":[]}"#,
+            r#"{"usage":{"completion_tokens":"10"}}"#,
+            r#"{"usage":{"completion_tokens":true}}"#,
+            r#"{"usage":{"completion_tokens":10.0}}"#,
+            r#"{"usage":{"completion_tokens":-1}}"#,
+        ] {
+            let value: Value = serde_json::from_str(malformed).unwrap();
+            assert_eq!(
+                extract_usage_completion_tokens(&value),
+                Err(PayloadShapeError),
+                "payload: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_only_frame_carries_no_token() {
+        let frame: Value = serde_json::from_str(
+            r#"{"id":"c3","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":10}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_content(&frame), Ok(None));
+        assert_eq!(extract_usage_completion_tokens(&frame), Ok(Some(10)));
     }
 }

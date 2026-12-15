@@ -32,4 +32,4 @@
 | 任务单 | 分支名 | 依赖 | 状态 | 核心交付 |
 |---|---|---|---|---|
 | [V2A-engine-dispatcher.md](V2A-engine-dispatcher.md) | `feat/v2a-engine-dispatcher` | v1 已合入 `main`（已合入 `main`） | `done` | `engines.py` 多引擎发现、fail-closed 解析与子进程调度 |
-| [V2B-unified-cli.md](V2B-unified-cli.md) | `feat/v2b-unified-cli` | `V2A` 已合入 `main` | `ready` | `cli.py` 集成 `engines` 子命令与 `--engine` / `--engine-bin` |
+| [V2B-unified-cli.md](V2B-unified-cli.md) | `feat/v2b-unified-cli` | `V2A` 已合入 `main`（已合入 `main`） | `done` | `cli.py` 集成 `engines` 子命令与 `--engine` / `--engine-bin` |

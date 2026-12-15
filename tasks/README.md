@@ -38,6 +38,15 @@
 
 | 任务单 | 负责 Agent | 分支名 | 依赖 | 状态 | 核心交付 |
 |---|---|---|---|---|---|
-| [V3A-rust-real-target.md](V3A-rust-real-target.md) | `pi`（DS 4.1） | `feat/v3-rust-real-target` | v3 契约已上 `main` | `ready` | `engines/rust/` 支持预热、usage、自定义头与 429 分类 |
-| [V3B-cpp-real-target.md](V3B-cpp-real-target.md) | Claude Code | `feat/v3-cpp-real-target` | v3 契约已上 `main` | `ready` | `engines/cpp/` 支持预热、usage、自定义头与非 2xx 优先级修复 |
-| [V3C-codex-chaos-redteam.md](V3C-codex-chaos-redteam.md) | Codex CLI | `feat/v3-chaos-redteam` | v3 契约已上 `main` | `ready` | `scripts/v3_chaos_arena.py` 混沌靶机与跨引擎 Red-Team 擂台 |
+| [V3A-rust-real-target.md](V3A-rust-real-target.md) | `pi`（DS 4.1） | `feat/v3-rust-real-target` | v3 契约已上 `main`（已合入 `main`） | `done` | `engines/rust/` 支持预热、usage、自定义头与 429 分类 |
+| [V3B-cpp-real-target.md](V3B-cpp-real-target.md) | Claude Code | `feat/v3-cpp-real-target` | v3 契约已上 `main`（已合入 `main`） | `done` | `engines/cpp/` 支持预热连接池复用、usage、自定义头与非 2xx 优先级修复 |
+| [V3C-codex-chaos-redteam.md](V3C-codex-chaos-redteam.md) | Codex CLI | `feat/v3-chaos-redteam` | v3 契约已上 `main`（已合入 `main`） | `done` | `scripts/v3_chaos_arena.py` 混沌靶机与跨引擎 Red-Team 擂台 |
+
+### v3 混沌红队三引擎大考成绩单（`scripts/v3_chaos_arena.py --engines python,rust,cpp`）
+
+| 对抗场景 | Python | Rust | C++20 |
+|---|---:|---:|---:|
+| `split_utf8_and_sticky` | PASS | PASS | PASS |
+| `rate_limit_429_storm` | PASS | PASS | PASS |
+| `mid_stream_disconnect_and_malformed` | PASS | PASS | PASS |
+| `warmup_and_headers` | PASS | PASS | PASS |

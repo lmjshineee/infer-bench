@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -35,6 +36,9 @@ struct ScenarioConfig {
   long long max_tokens = 8;
   double timeout_s = 10.0;
   long long seed = 42;
+  long long warmup_requests = 0;
+  bool include_usage = false;
+  std::map<std::string, std::string> extra_headers;
 };
 
 struct ScenarioError {
@@ -49,5 +53,9 @@ std::optional<ScenarioConfig> load_scenario(const std::string& path, ScenarioErr
 
 // Build `scenario.num_requests` prompts deterministically from `scenario.seed`.
 std::vector<std::string> generate_prompts(const ScenarioConfig& scenario);
+
+// Build `scenario.warmup_requests` deterministic warmup prompts from an independent seed.
+// Never perturbs `generate_prompts`.
+std::vector<std::string> generate_warmup_prompts(const ScenarioConfig& scenario);
 
 }  // namespace infer_bench

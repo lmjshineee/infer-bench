@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -70,6 +71,8 @@ struct Transfer {
   Clock::time_point last_token_at;
   Clock::time_point done_at;
   std::int64_t output_tokens = 0;
+  bool has_usage_tokens = false;
+  std::int64_t usage_completion_tokens = 0;
   std::vector<double> itl_ms;
 
   // A malformed frame aborts the transfer; the reason must survive until completion.
@@ -113,6 +116,16 @@ std::size_t write_callback(char* data, std::size_t size, std::size_t count, void
       aborted = true;
       return;
     }
+    const sse::Usage usage = sse::extract_usage(*event);
+    if (usage.status == sse::UsageStatus::Invalid) {
+      transfer->error = Transfer::LocalError::InvalidPayload;
+      aborted = true;
+      return;
+    }
+    if (usage.status == sse::UsageStatus::ValidTokens) {
+      transfer->has_usage_tokens = true;
+      transfer->usage_completion_tokens = usage.completion_tokens;
+    }
     if (!content.has_token()) {
       return;
     }
@@ -137,6 +150,19 @@ std::size_t write_callback(char* data, std::size_t size, std::size_t count, void
 void finish_transfer(const Transfer& transfer, CURLcode result, long status,
                      RequestRecord& record) {
   record.status_code = status > 0 ? std::optional<long>(status) : std::nullopt;
+  record.ok = false;
+  record.ttft_ms = std::nullopt;
+  record.itl_ms.clear();
+  record.e2e_ms = std::nullopt;
+  record.output_tokens = 0;
+  record.error_type.clear();
+
+  // SPEC §8.4: non-2xx always wins, even when the body carried `data: [DONE]` or
+  // malformed frames; any latency samples observed for it are discarded.
+  if (status > 0 && !(status >= 200 && status < 300)) {
+    record.error_type = "http_" + std::to_string(status);
+    return;
+  }
 
   if (transfer.done_seen) {
     record.ok = true;
@@ -145,14 +171,10 @@ void finish_transfer(const Transfer& transfer, CURLcode result, long status,
     }
     record.itl_ms = transfer.itl_ms;
     record.e2e_ms = elapsed_ms(transfer.started_at, transfer.done_at);
-    record.output_tokens = transfer.output_tokens;
+    record.output_tokens =
+        transfer.has_usage_tokens ? transfer.usage_completion_tokens : transfer.output_tokens;
     return;
   }
-
-  record.ok = false;
-  record.ttft_ms = std::nullopt;
-  record.e2e_ms = std::nullopt;
-  record.output_tokens = 0;
 
   switch (transfer.error) {
     case Transfer::LocalError::InvalidJson:
@@ -166,10 +188,6 @@ void finish_transfer(const Transfer& transfer, CURLcode result, long status,
   }
   if (result == CURLE_OPERATION_TIMEDOUT) {
     record.error_type = "timeout";
-    return;
-  }
-  if (status > 0 && !(status >= 200 && status < 300)) {
-    record.error_type = "http_" + std::to_string(status);
     return;
   }
   // A transport failure after the first body byte means the stream broke mid-flight;
@@ -186,6 +204,9 @@ std::string build_request_body(const ScenarioConfig& scenario, const std::string
   body += format_json_string(prompt);
   body += "}],\"stream\":true,\"max_tokens\":";
   body += std::to_string(scenario.max_tokens);
+  if (scenario.include_usage) {
+    body += ",\"stream_options\":{\"include_usage\":true}";
+  }
   body += "}";
   return body;
 }
@@ -207,7 +228,44 @@ struct RequestOptions {
   std::string url;
   std::string api_key;
   long timeout_ms = 15000;
+  std::map<std::string, std::string> extra_headers;
 };
+
+bool to_lower_equal(std::string_view left, std::string_view right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    char l = left[i];
+    char r = right[i];
+    if (l >= 'A' && l <= 'Z') {
+      l = static_cast<char>(l - 'A' + 'a');
+    }
+    if (r >= 'A' && r <= 'Z') {
+      r = static_cast<char>(r - 'A' + 'a');
+    }
+    if (l != r) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool validate_extra_headers(const std::map<std::string, std::string>& headers,
+                            std::string& error) {
+  for (const auto& [name, value] : headers) {
+    if (name.find_first_not_of(" \t") == std::string::npos) {
+      error = "scenario field 'extra_headers' header name must be a non-empty string";
+      return false;
+    }
+    if (name.find('\r') != std::string::npos || name.find('\n') != std::string::npos ||
+        value.find('\r') != std::string::npos || value.find('\n') != std::string::npos) {
+      error = "scenario field 'extra_headers' must not contain CR or LF characters";
+      return false;
+    }
+  }
+  return true;
+}
 
 void configure_handle(CURL* handle, const RequestOptions& options, const std::string& body,
                       curl_slist* headers, Transfer& transfer) {
@@ -281,12 +339,32 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
   curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, quota);
 
   curl_slist* headers = nullptr;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
-  headers = curl_slist_append(headers, "Accept: text/event-stream");
-  if (!options.api_key.empty()) {
-    headers = curl_slist_append(headers, ("Authorization: Bearer " + options.api_key).c_str());
+  const auto append_header = [&headers](const std::string& line) {
+    curl_slist* updated = curl_slist_append(headers, line.c_str());
+    if (updated == nullptr) {
+      return false;
+    }
+    headers = updated;
+    return true;
+  };
+  bool headers_ok = append_header("Content-Type: application/json") &&
+                    append_header("Accept: text/event-stream");
+  if (headers_ok) {
+    for (const auto& [name, value] : options.extra_headers) {
+      if (!options.api_key.empty() && to_lower_equal(name, "authorization")) {
+        continue;
+      }
+      if (!append_header(name + ": " + value)) {
+        headers_ok = false;
+        break;
+      }
+    }
   }
-  if (headers == nullptr) {
+  if (headers_ok && !options.api_key.empty()) {
+    headers_ok = append_header("Authorization: Bearer " + options.api_key);
+  }
+  if (!headers_ok) {
+    curl_slist_free_all(headers);
     curl_multi_cleanup(multi);
     result.failed = true;
     result.failure = "cannot build curl headers";
@@ -432,6 +510,51 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
   cleanup();
 }
 
+// Run one batch (warmup or measured) across the sharded workers. Returns the elapsed
+// seconds from just before thread launch until all workers join, or nullopt on failure.
+std::optional<double> execute_batch(const ScenarioConfig& scenario,
+                                    const RequestOptions& options,
+                                    const std::vector<std::string>& bodies,
+                                    std::size_t total, long long max_concurrency,
+                                    std::vector<RequestRecord>& records,
+                                    std::string& failure) {
+  const ShardPlan plan = plan_shards(total, max_concurrency, resolve_requested_workers());
+  std::vector<WorkerResult> results(plan.workers);
+  std::vector<std::thread> threads;
+  threads.reserve(plan.workers);
+
+  const auto start = Clock::now();
+  try {
+    for (std::size_t index = 0; index < plan.workers; ++index) {
+      const long long quota = plan.quotas[index];
+      threads.emplace_back([&, index, quota]() {
+        run_worker(index, quota, scenario, options, bodies, records, plan.workers, total, start,
+                   results[index]);
+      });
+    }
+  } catch (const std::system_error& exception) {
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+    failure = std::string("cannot start worker thread: ") + exception.what();
+    return std::nullopt;
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  const double duration_s = std::chrono::duration<double>(Clock::now() - start).count();
+
+  for (std::size_t index = 0; index < results.size(); ++index) {
+    if (!results[index].failed) {
+      continue;
+    }
+    failure = plan.workers > 1 ? "worker " + std::to_string(index) + ": " + results[index].failure
+                               : results[index].failure;
+    return std::nullopt;
+  }
+  return duration_s;
+}
+
 }  // namespace
 
 std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
@@ -454,6 +577,14 @@ std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
                    std::to_string(*scenario.arrival_rate_rps);
     return std::nullopt;
   }
+  if (scenario.warmup_requests < 0) {
+    sink.message =
+        "warmup_requests must be >= 0, got " + std::to_string(scenario.warmup_requests);
+    return std::nullopt;
+  }
+  if (!validate_extra_headers(scenario.extra_headers, sink.message)) {
+    return std::nullopt;
+  }
 
   const std::size_t total = static_cast<std::size_t>(scenario.num_requests);
   const long long max_concurrency = static_cast<long long>(scenario.max_concurrency);
@@ -470,6 +601,7 @@ std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
   options.timeout_ms =
       static_cast<long>(std::clamp(std::ceil(scenario.timeout_s * 1000.0), 1.0,
                                    24.0 * 3600.0 * 1000.0));
+  options.extra_headers = scenario.extra_headers;
 
   // curl_global_init() is not thread-safe, so it must happen before any worker starts.
   CurlGlobal curl_global;
@@ -478,44 +610,37 @@ std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
     return std::nullopt;
   }
 
-  const ShardPlan plan = plan_shards(total, max_concurrency, resolve_requested_workers());
+  if (scenario.warmup_requests > 0) {
+    const std::size_t warmup_total = static_cast<std::size_t>(scenario.warmup_requests);
+    std::vector<std::string> warmup_bodies;
+    warmup_bodies.reserve(warmup_total);
+    for (const std::string& prompt : generate_warmup_prompts(scenario)) {
+      warmup_bodies.push_back(build_request_body(scenario, prompt));
+    }
+    // Warmup is unpaced, bounded by max_concurrency, and its records and timing are
+    // discarded before the measured window begins.
+    ScenarioConfig warmup_scenario = scenario;
+    warmup_scenario.arrival_rate_rps.reset();
+    std::vector<RequestRecord> warmup_records(warmup_total);
+    std::string failure;
+    if (!execute_batch(warmup_scenario, options, warmup_bodies, warmup_total, max_concurrency,
+                       warmup_records, failure)
+             .has_value()) {
+      sink.message = failure;
+      return std::nullopt;
+    }
+  }
+
   std::vector<RequestRecord> records(total);
-  std::vector<WorkerResult> results(plan.workers);
-  std::vector<std::thread> threads;
-  threads.reserve(plan.workers);
-
-  const auto start = Clock::now();
-  try {
-    for (std::size_t index = 0; index < plan.workers; ++index) {
-      const long long quota = plan.quotas[index];
-      threads.emplace_back([&, index, quota]() {
-        run_worker(index, quota, scenario, options, bodies, records, plan.workers, total, start,
-                   results[index]);
-      });
-    }
-  } catch (const std::system_error& exception) {
-    for (std::thread& thread : threads) {
-      thread.join();
-    }
-    sink.message = std::string("cannot start worker thread: ") + exception.what();
-    return std::nullopt;
-  }
-  for (std::thread& thread : threads) {
-    thread.join();
-  }
-  const double duration_s = std::chrono::duration<double>(Clock::now() - start).count();
-
-  for (std::size_t index = 0; index < results.size(); ++index) {
-    if (!results[index].failed) {
-      continue;
-    }
-    sink.message = plan.workers > 1
-                       ? "worker " + std::to_string(index) + ": " + results[index].failure
-                       : results[index].failure;
+  std::string failure;
+  const auto duration_s = execute_batch(scenario, options, bodies, total, max_concurrency,
+                                        records, failure);
+  if (!duration_s.has_value()) {
+    sink.message = failure;
     return std::nullopt;
   }
 
-  return aggregate_report(scenario.name, target_url, records, duration_s);
+  return aggregate_report(scenario.name, target_url, records, *duration_s);
 }
 
 }  // namespace infer_bench

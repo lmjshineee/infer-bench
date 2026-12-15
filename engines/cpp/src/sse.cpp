@@ -102,4 +102,38 @@ Content extract_content(const json::Value& event) {
   return result;
 }
 
+Usage extract_usage(const json::Value& event) {
+  Usage result;
+  if (!event.is_object()) {
+    result.status = UsageStatus::Invalid;
+    return result;
+  }
+  const json::Value* usage = event.find("usage");
+  if (usage == nullptr || usage->is_null()) {
+    return result;
+  }
+  if (!usage->is_object()) {
+    result.status = UsageStatus::Invalid;
+    return result;
+  }
+  const json::Value* tokens = usage->find("completion_tokens");
+  if (tokens == nullptr || tokens->is_null()) {
+    return result;
+  }
+  if (!tokens->is_integer()) {
+    result.status = UsageStatus::Invalid;
+    return result;
+  }
+  const double value = tokens->as_number();
+  // 2^53 - 1 is the largest integer exactly representable in a JSON double.
+  constexpr double kMaxExactInteger = 9007199254740991.0;
+  if (!(value >= 0.0) || value > kMaxExactInteger) {
+    result.status = UsageStatus::Invalid;
+    return result;
+  }
+  result.status = UsageStatus::ValidTokens;
+  result.completion_tokens = static_cast<long long>(value);
+  return result;
+}
+
 }  // namespace infer_bench::sse

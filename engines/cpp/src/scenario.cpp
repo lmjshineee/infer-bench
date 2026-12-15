@@ -299,12 +299,12 @@ std::optional<Scalar> parse_scalar(std::string_view raw, std::string& error) {
   if (lowered == "null" || lowered == "~") {
     return scalar;  // Null
   }
-  if (lowered == "true" || lowered == "yes" || lowered == "on") {
+  if (lowered == "true") {
     scalar.kind = ScalarKind::Bool;
     scalar.boolean = true;
     return scalar;
   }
-  if (lowered == "false" || lowered == "no" || lowered == "off") {
+  if (lowered == "false") {
     scalar.kind = ScalarKind::Bool;
     scalar.boolean = false;
     return scalar;
@@ -331,11 +331,68 @@ std::optional<Scalar> parse_scalar(std::string_view raw, std::string& error) {
 
 // ------------------------------------------------------------------ YAML mapping
 
-using YamlMapping = std::map<std::string, Scalar>;
+struct Field {
+  Scalar scalar;
+  bool is_mapping = false;
+  std::map<std::string, Scalar> mapping;
+};
+
+using YamlMapping = std::map<std::string, Field>;
+
+std::string_view strip_comment(std::string_view raw) {
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '#' && (i == 0 || is_space(raw[i - 1]))) {
+      return trim(raw.substr(0, i));
+    }
+  }
+  return trim(raw);
+}
+
+bool parse_key_value(std::string_view body, std::string& key, std::string_view& raw_value,
+                     std::string& error) {
+  body = trim(body);
+  if (body.empty()) {
+    error = "empty YAML line";
+    return false;
+  }
+  if (body.front() == '"' || body.front() == '\'') {
+    std::size_t cursor = 0;
+    std::string decoded;
+    if (!parse_quoted(body, cursor, decoded, error)) {
+      return false;
+    }
+    const std::string_view rest = trim(body.substr(cursor));
+    if (rest.empty() || rest.front() != ':') {
+      error = "expected ':' after quoted key";
+      return false;
+    }
+    key = std::move(decoded);
+    raw_value = rest.substr(1);
+    return true;
+  }
+  std::size_t separator = std::string_view::npos;
+  for (std::size_t i = 0; i < body.size(); ++i) {
+    if (body[i] != ':') {
+      continue;
+    }
+    if (i + 1 == body.size() || is_space(body[i + 1])) {
+      separator = i;
+      break;
+    }
+  }
+  if (separator == std::string_view::npos) {
+    error = "line is not a 'key: value' pair: " + std::string(body);
+    return false;
+  }
+  key = std::string(trim(body.substr(0, separator)));
+  raw_value = body.substr(separator + 1);
+  return true;
+}
 
 bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& error) {
   std::size_t line_number = 0;
   std::size_t cursor = 0;
+  bool in_headers_block = false;
   while (cursor <= text.size()) {
     std::size_t newline = text.find('\n', cursor);
     if (newline == std::string_view::npos) {
@@ -352,44 +409,85 @@ bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& er
       continue;
     }
     if (stripped == "---" || stripped == "...") {
+      in_headers_block = false;
       continue;  // optional document marker
     }
     if (is_space(line.front())) {
-      error = "scenario file must be a flat YAML mapping (line " +
-              std::to_string(line_number) + " is indented)";
-      return false;
+      if (!in_headers_block) {
+        error = "scenario file must be a flat YAML mapping (line " +
+                std::to_string(line_number) + " is indented)";
+        return false;
+      }
+      std::size_t indent = 0;
+      while (indent < line.size() && is_space(line[indent])) {
+        ++indent;
+      }
+      if (indent != 2 || line[0] != ' ' || line[1] != ' ') {
+        error = "line " + std::to_string(line_number) +
+                ": extra_headers entries must be indented by exactly two spaces";
+        return false;
+      }
+      std::string header_name;
+      std::string_view header_raw;
+      if (!parse_key_value(line.substr(2), header_name, header_raw, error)) {
+        error = "line " + std::to_string(line_number) + ": " + error;
+        return false;
+      }
+      auto scalar = parse_scalar(header_raw, error);
+      if (!scalar.has_value()) {
+        error = "line " + std::to_string(line_number) + ": " + error;
+        return false;
+      }
+      auto field_it = out.find("extra_headers");
+      if (field_it == out.end() || !field_it->second.is_mapping) {
+        error = "line " + std::to_string(line_number) +
+                ": extra_headers is not a block mapping";
+        return false;
+      }
+      field_it->second.mapping[header_name] = std::move(*scalar);
+      continue;
     }
+    in_headers_block = false;
     if (stripped.front() == '-') {
       error = "scenario file must contain a YAML mapping, not a sequence";
       return false;
     }
-    // Key/value separator: the first ':' that is followed by a space or end-of-line.
-    std::size_t separator = std::string_view::npos;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-      if (line[i] != ':') {
-        continue;
-      }
-      if (i + 1 == line.size() || is_space(line[i + 1])) {
-        separator = i;
-        break;
-      }
-    }
-    if (separator == std::string_view::npos) {
-      error = "line " + std::to_string(line_number) +
-              " is not a 'key: value' pair: " + std::string(stripped);
+    std::string key;
+    std::string_view raw_value;
+    if (!parse_key_value(line, key, raw_value, error)) {
+      error = "line " + std::to_string(line_number) + ": " + error;
       return false;
     }
-    const std::string_view key = trim(line.substr(0, separator));
     if (key.empty()) {
       error = "line " + std::to_string(line_number) + " has an empty key";
       return false;
     }
-    auto scalar = parse_scalar(line.substr(separator + 1), error);
-    if (!scalar.has_value()) {
-      error = "line " + std::to_string(line_number) + ": " + error;
-      return false;
+    Field field;
+    if (key == "extra_headers") {
+      const std::string_view bare = strip_comment(raw_value);
+      if (bare == "{}" || bare.empty() || to_lower(bare) == "null" || bare == "~") {
+        field.is_mapping = true;
+        field.scalar.kind = ScalarKind::Null;
+        if (bare.empty()) {
+          in_headers_block = true;
+        }
+      } else {
+        auto scalar = parse_scalar(raw_value, error);
+        if (!scalar.has_value()) {
+          error = "line " + std::to_string(line_number) + ": " + error;
+          return false;
+        }
+        field.scalar = std::move(*scalar);
+      }
+    } else {
+      auto scalar = parse_scalar(raw_value, error);
+      if (!scalar.has_value()) {
+        error = "line " + std::to_string(line_number) + ": " + error;
+        return false;
+      }
+      field.scalar = std::move(*scalar);
     }
-    out[std::string(key)] = std::move(*scalar);
+    out[key] = std::move(field);
   }
   if (out.empty()) {
     error = "scenario file must contain a YAML mapping";
@@ -402,9 +500,10 @@ bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& er
 
 bool unknown_fields(const YamlMapping& mapping, std::string& error) {
   static constexpr const char* kKnown[] = {
-      "name",          "model",     "num_requests",       "max_concurrency",
-      "arrival_rate_rps", "prompt_chars", "shared_prefix_ratio", "max_tokens",
-      "timeout_s",     "seed",
+      "name",            "model",          "num_requests",     "max_concurrency",
+      "arrival_rate_rps", "prompt_chars",  "shared_prefix_ratio", "max_tokens",
+      "timeout_s",       "seed",           "warmup_requests",  "include_usage",
+      "extra_headers",
   };
   std::string unknowns;
   for (const auto& entry : mapping) {
@@ -430,30 +529,40 @@ bool unknown_fields(const YamlMapping& mapping, std::string& error) {
   return false;
 }
 
-bool as_int(const std::string& key, const Scalar& scalar, long long& out, std::string& error) {
-  if (scalar.kind != ScalarKind::Number || !scalar.is_integer) {
+bool as_int(const std::string& key, const Field& field, long long& out, std::string& error) {
+  if (field.is_mapping || field.scalar.kind != ScalarKind::Number || !field.scalar.is_integer) {
     error = "scenario field '" + key + "' must be an integer";
     return false;
   }
-  out = scalar.integer;
+  out = field.scalar.integer;
   return true;
 }
 
-bool as_float(const std::string& key, const Scalar& scalar, double& out, std::string& error) {
-  if (scalar.kind != ScalarKind::Number) {
+bool as_float(const std::string& key, const Field& field, double& out, std::string& error) {
+  if (field.is_mapping || field.scalar.kind != ScalarKind::Number) {
     error = "scenario field '" + key + "' must be a number";
     return false;
   }
-  out = scalar.number;
+  out = field.scalar.number;
   return true;
 }
 
-bool as_string(const std::string& key, const Scalar& scalar, std::string& out, std::string& error) {
-  if (scalar.kind != ScalarKind::String || trim(scalar.text).empty()) {
+bool as_string(const std::string& key, const Field& field, std::string& out, std::string& error) {
+  if (field.is_mapping || field.scalar.kind != ScalarKind::String ||
+      trim(field.scalar.text).empty()) {
     error = "scenario field '" + key + "' must be a non-empty string";
     return false;
   }
-  out = scalar.text;
+  out = field.scalar.text;
+  return true;
+}
+
+bool as_bool(const std::string& key, const Field& field, bool& out, std::string& error) {
+  if (field.is_mapping || field.scalar.kind != ScalarKind::Bool) {
+    error = "scenario field '" + key + "' must be a boolean";
+    return false;
+  }
+  out = field.scalar.boolean;
   return true;
 }
 
@@ -467,6 +576,40 @@ bool optional_float(const YamlMapping& mapping, const std::string& key, double& 
                     std::string& error) {
   const auto it = mapping.find(key);
   return it == mapping.end() || as_float(key, it->second, out, error);
+}
+
+bool optional_bool(const YamlMapping& mapping, const std::string& key, bool& out,
+                   std::string& error) {
+  const auto it = mapping.find(key);
+  return it == mapping.end() || as_bool(key, it->second, out, error);
+}
+
+bool parse_extra_headers(const Field& field, std::map<std::string, std::string>& out,
+                         std::string& error) {
+  if (!field.is_mapping) {
+    error = "scenario field 'extra_headers' must be a mapping";
+    return false;
+  }
+  for (const auto& entry : field.mapping) {
+    const std::string& name = entry.first;
+    const Scalar& value = entry.second;
+    if (trim(name).empty()) {
+      error = "scenario field 'extra_headers' header name must be a non-empty string";
+      return false;
+    }
+    if (value.kind != ScalarKind::String) {
+      error = "scenario field 'extra_headers[" + name + "]' must be a string";
+      return false;
+    }
+    if (name.find('\r') != std::string::npos || name.find('\n') != std::string::npos ||
+        value.text.find('\r') != std::string::npos ||
+        value.text.find('\n') != std::string::npos) {
+      error = "scenario field 'extra_headers' must not contain CR or LF characters";
+      return false;
+    }
+    out[name] = value.text;
+  }
+  return true;
 }
 
 bool validate(const ScenarioConfig& scenario, std::string& error) {
@@ -498,6 +641,11 @@ bool validate(const ScenarioConfig& scenario, std::string& error) {
   if (scenario.arrival_rate_rps.has_value() && !(*scenario.arrival_rate_rps > 0.0)) {
     error = "arrival_rate_rps must be > 0 when set, got " +
             std::to_string(*scenario.arrival_rate_rps);
+    return false;
+  }
+  if (scenario.warmup_requests < 0) {
+    error = "warmup_requests must be >= 0, got " +
+            std::to_string(scenario.warmup_requests);
     return false;
   }
   return true;
@@ -536,7 +684,7 @@ std::optional<ScenarioConfig> parse_scenario(std::string_view yaml, ScenarioErro
     }
   }
   const auto rate_it = mapping.find("arrival_rate_rps");
-  if (rate_it != mapping.end() && rate_it->second.kind != ScalarKind::Null) {
+  if (rate_it != mapping.end() && rate_it->second.scalar.kind != ScalarKind::Null) {
     double rate = 0.0;
     if (!as_float("arrival_rate_rps", rate_it->second, rate, message)) {
       sink.message = message;
@@ -549,10 +697,18 @@ std::optional<ScenarioConfig> parse_scenario(std::string_view yaml, ScenarioErro
       !optional_int(mapping, "prompt_chars", scenario.prompt_chars, message) ||
       !optional_int(mapping, "max_tokens", scenario.max_tokens, message) ||
       !optional_int(mapping, "seed", scenario.seed, message) ||
+      !optional_int(mapping, "warmup_requests", scenario.warmup_requests, message) ||
+      !optional_bool(mapping, "include_usage", scenario.include_usage, message) ||
       !optional_float(mapping, "shared_prefix_ratio", scenario.shared_prefix_ratio, message) ||
       !optional_float(mapping, "timeout_s", scenario.timeout_s, message)) {
     sink.message = message;
     return std::nullopt;
+  }
+  if (const auto headers_it = mapping.find("extra_headers"); headers_it != mapping.end()) {
+    if (!parse_extra_headers(headers_it->second, scenario.extra_headers, message)) {
+      sink.message = message;
+      return std::nullopt;
+    }
   }
   if (!validate(scenario, message)) {
     sink.message = message;
@@ -671,6 +827,35 @@ std::vector<std::string> generate_prompts(const ScenarioConfig& scenario) {
       }
     }
     prompt += random_text(tail_len);
+    prompts.push_back(std::move(prompt));
+  }
+  return prompts;
+}
+
+std::vector<std::string> generate_warmup_prompts(const ScenarioConfig& scenario) {
+  std::vector<std::string> prompts;
+  if (scenario.warmup_requests <= 0) {
+    return prompts;
+  }
+  const std::size_t total_chars = static_cast<std::size_t>(
+      std::max<long long>(scenario.prompt_chars, static_cast<long long>(kMinSharedPrefixChars)));
+  SplitMix64 rng(static_cast<unsigned long long>(scenario.seed) ^ 0x5A5A5A5AULL);
+  auto random_text = [&rng](std::size_t length) {
+    std::string text;
+    text.reserve(length);
+    for (std::size_t i = 0; i < length; ++i) {
+      text.push_back(kPromptAlphabet[rng.below(kPromptAlphabet.size())]);
+    }
+    return text;
+  };
+  prompts.reserve(static_cast<std::size_t>(scenario.warmup_requests));
+  for (long long index = 0; index < scenario.warmup_requests; ++index) {
+    char tag_buffer[32];
+    std::snprintf(tag_buffer, sizeof(tag_buffer), "warmup-%06lld-",
+                  static_cast<long long>(index));
+    const std::size_t tag_len = std::strlen(tag_buffer);
+    std::string prompt(tag_buffer);
+    prompt += random_text(total_chars > tag_len ? total_chars - tag_len : 0);
     prompts.push_back(std::move(prompt));
   }
   return prompts;

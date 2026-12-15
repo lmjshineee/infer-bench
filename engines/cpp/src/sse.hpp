@@ -92,4 +92,22 @@ struct Content {
 // only valid while the parsed `event` is alive.
 Content extract_content(const json::Value& event);
 
+// Result of validating the optional top-level `usage` object of one chunk.
+enum class UsageStatus {
+  // No `usage` field, `usage: null`, no `usage.completion_tokens`, or null tokens.
+  NotPresent,
+  // `usage.completion_tokens` is a valid non-negative JSON integer.
+  ValidTokens,
+  // `usage` is not an object or `completion_tokens` is not a non-negative integer.
+  Invalid,
+};
+
+struct Usage {
+  UsageStatus status = UsageStatus::NotPresent;
+  long long completion_tokens = 0;
+};
+
+// Validate `usage` / `usage.completion_tokens` of one parsed chunk.
+Usage extract_usage(const json::Value& event);
+
 }  // namespace infer_bench::sse

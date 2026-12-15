@@ -393,6 +393,7 @@ bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& er
   std::size_t line_number = 0;
   std::size_t cursor = 0;
   bool in_headers_block = false;
+  std::size_t headers_indent = 0;
   while (cursor <= text.size()) {
     std::size_t newline = text.find('\n', cursor);
     if (newline == std::string_view::npos) {
@@ -410,6 +411,7 @@ bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& er
     }
     if (stripped == "---" || stripped == "...") {
       in_headers_block = false;
+      headers_indent = 0;
       continue;  // optional document marker
     }
     if (is_space(line.front())) {
@@ -420,16 +422,23 @@ bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& er
       }
       std::size_t indent = 0;
       while (indent < line.size() && is_space(line[indent])) {
+        if (line[indent] == '\t') {
+          error = "line " + std::to_string(line_number) +
+                  ": tab indentation is not allowed";
+          return false;
+        }
         ++indent;
       }
-      if (indent != 2 || line[0] != ' ' || line[1] != ' ') {
+      if (headers_indent == 0) {
+        headers_indent = indent;
+      } else if (indent != headers_indent) {
         error = "line " + std::to_string(line_number) +
-                ": extra_headers entries must be indented by exactly two spaces";
+                ": extra_headers entries must align with the first entry";
         return false;
       }
       std::string header_name;
       std::string_view header_raw;
-      if (!parse_key_value(line.substr(2), header_name, header_raw, error)) {
+      if (!parse_key_value(line.substr(indent), header_name, header_raw, error)) {
         error = "line " + std::to_string(line_number) + ": " + error;
         return false;
       }
@@ -448,6 +457,7 @@ bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& er
       continue;
     }
     in_headers_block = false;
+    headers_indent = 0;
     if (stripped.front() == '-') {
       error = "scenario file must contain a YAML mapping, not a sequence";
       return false;
@@ -470,6 +480,7 @@ bool parse_yaml_mapping(std::string_view text, YamlMapping& out, std::string& er
         field.scalar.kind = ScalarKind::Null;
         if (bare.empty()) {
           in_headers_block = true;
+          headers_indent = 0;
         }
       } else {
         auto scalar = parse_scalar(raw_value, error);

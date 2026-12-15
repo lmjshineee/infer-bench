@@ -756,6 +756,19 @@ void test_scenario_v3_defaults_and_mapping() {
     CHECK(quoted->extra_headers.at("X-Empty").empty());
   }
 
+  const auto four_space = infer_bench::parse_scenario(
+      "name: four-space-indent\n"
+      "extra_headers:\n"
+      "    X-Four-A: alpha\n"
+      "    X-Four-B: \"beta\"\n",
+      &error);
+  CHECK(four_space.has_value());
+  if (four_space.has_value()) {
+    CHECK(four_space->extra_headers.size() == 2);
+    CHECK(four_space->extra_headers.at("X-Four-A") == "alpha");
+    CHECK(four_space->extra_headers.at("X-Four-B") == "beta");
+  }
+
   const char* empty_forms[] = {
       "name: inline\nextra_headers: {}\n",
       "name: explicit-null\nextra_headers: null\n",
@@ -791,8 +804,10 @@ void test_scenario_v3_rejects_bad_input() {
       "name: x\nextra_headers:\n  \"X-Bad\\r\": ok\n",
       "name: x\nextra_headers:\n  X-Bad: \"line1\\nline2\"\n",
       "name: x\nextra_headers:\n  X-Empty:\n",
-      "name: x\nextra_headers:\n   X-TooDeep: v\n",
-      "name: x\nextra_headers:\n X-One: v\n",
+      "name: x\nextra_headers:\n  X-A: v\n    X-B: w\n",
+      "name: x\nextra_headers:\n    X-A: v\n  X-B: w\n",
+      "name: x\nextra_headers:\n\tX-Tab: v\n",
+      "name: x\nextra_headers:\n    X-A: v\n\tX-B: w\n",
       "name: x\nextra_headers: null\n  X-Child: v\n",
       "name: x\nextra_headers: {}\n  X-Child: v\n",
       "name: x\nother:\n  k: v\n",

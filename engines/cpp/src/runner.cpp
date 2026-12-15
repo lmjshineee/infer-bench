@@ -25,10 +25,12 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -317,22 +319,72 @@ long long resolve_requested_workers() {
   return requested;
 }
 
+// Synchronisation point at the end of the warmup phase. Every worker arrives once; the
+// last arrival records the single shared measured-phase start timestamp. This keeps the
+// same worker threads, curl_multi handles and keep-alive connection pools alive from
+// warmup into the measured window without busy-waiting.
+struct StartGate {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::size_t expected = 0;
+  std::size_t finished = 0;
+  bool ready = false;
+  Clock::time_point start;
+
+  Clock::time_point wait() {
+    std::unique_lock<std::mutex> lock(mutex);
+    ++finished;
+    if (finished >= expected) {
+      start = Clock::now();
+      ready = true;
+      cv.notify_all();
+    } else {
+      cv.wait(lock, [this]() { return ready; });
+    }
+    return start;
+  }
+
+  // Thread creation failed part-way: release the workers that did start so join cannot
+  // deadlock. They will report the failure through `WorkerResult`.
+  void abort_to(std::size_t launched) {
+    std::lock_guard<std::mutex> lock(mutex);
+    expected = launched;
+    if (launched == 0 || finished >= expected) {
+      if (!ready) {
+        start = Clock::now();
+        ready = true;
+      }
+      cv.notify_all();
+    }
+  }
+};
+
 // Run one shard: an independent curl_multi loop that dispatches only the request indices
 // owned by `worker_index` and writes their records into the shared, index-addressed
 // `records` vector (distinct elements per worker, so no synchronisation is required).
 void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig& scenario,
-                const RequestOptions& options, const std::vector<std::string>& bodies,
-                std::vector<RequestRecord>& records, std::size_t workers, std::size_t total,
-                Clock::time_point start, WorkerResult& result) {
-  if (worker_index >= total) {
+                const RequestOptions& options, const std::vector<std::string>& warmup_bodies,
+                const std::vector<std::string>& bodies,
+                std::vector<RequestRecord>& warmup_records,
+                std::vector<RequestRecord>& records, std::size_t workers,
+                std::size_t warmup_total, std::size_t total, StartGate& gate,
+                WorkerResult& result) {
+  if (worker_index >= total && worker_index >= warmup_total) {
+    gate.wait();
     return;
   }
-  const std::size_t local_count = (total - worker_index + workers - 1) / workers;
+  const std::size_t local_count =
+      worker_index < total ? (total - worker_index + workers - 1) / workers : 0;
+  const std::size_t warmup_local_count =
+      worker_index < warmup_total
+          ? (warmup_total - worker_index + workers - 1) / workers
+          : 0;
 
   CURLM* multi = curl_multi_init();
   if (multi == nullptr) {
     result.failed = true;
     result.failure = "cannot create curl multi handle";
+    gate.wait();
     return;
   }
   curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, quota);
@@ -347,14 +399,30 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
     headers = updated;
     return true;
   };
-  bool headers_ok = append_header("Content-Type: application/json") &&
-                    append_header("Accept: text/event-stream");
+  const auto has_extra_header = [&options](std::string_view wanted) {
+    for (const auto& entry : options.extra_headers) {
+      if (to_lower_equal(entry.first, wanted)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool headers_ok = true;
+  if (!has_extra_header("content-type")) {
+    headers_ok = append_header("Content-Type: application/json");
+  }
+  if (headers_ok && !has_extra_header("accept")) {
+    headers_ok = append_header("Accept: text/event-stream");
+  }
   if (headers_ok) {
     for (const auto& [name, value] : options.extra_headers) {
       if (!options.api_key.empty() && to_lower_equal(name, "authorization")) {
         continue;
       }
-      if (!append_header(name + ": " + value)) {
+      // libcurl treats "Name:" / "Name: " as a request to remove a header; the
+      // semicolon form is required to send an explicitly empty header value.
+      const std::string line = value.empty() ? name + ";" : name + ": " + value;
+      if (!append_header(line)) {
         headers_ok = false;
         break;
       }
@@ -365,194 +433,174 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
   }
   if (!headers_ok) {
     curl_slist_free_all(headers);
+    headers = nullptr;
     curl_multi_cleanup(multi);
+    multi = nullptr;
     result.failed = true;
     result.failure = "cannot build curl headers";
+    gate.wait();
     return;
   }
 
-  // Stable addresses for CURLOPT_PRIVATE: sized once, never reallocated.
-  std::vector<Transfer> transfers(local_count);
-  std::vector<CURL*> handles(local_count, nullptr);
   // Easy handles are expensive to create; each worker recycles at most `quota` of them
   // (one per in-flight slot) via curl_easy_reset, which keeps the multi handle's
-  // connection cache and therefore the HTTP/1.1 keep-alive sockets intact.
+  // connection cache and therefore the HTTP/1.1 keep-alive sockets intact across both
+  // the warmup and measured phases.
   std::vector<CURL*> idle_handles;
   idle_handles.reserve(static_cast<std::size_t>(quota));
 
-  const auto cleanup = [&]() {
-    for (CURL* handle : handles) {
-      if (handle != nullptr) {
+  const auto run_phase = [&](const std::vector<std::string>& phase_bodies,
+                             std::vector<RequestRecord>& phase_records,
+                             std::size_t phase_local_count, Clock::time_point phase_start,
+                             bool paced) {
+    // Stable addresses for CURLOPT_PRIVATE: sized once, never reallocated during the phase.
+    std::vector<Transfer> transfers(phase_local_count);
+    std::vector<CURL*> handles(phase_local_count, nullptr);
+    std::size_t next_local = 0;
+    long long active = 0;
+    std::size_t dispatched_since_perform = 0;
+
+    // Is the globally scheduled depart time of `global_index` already reached? Unpaced
+    // phases are always due. Reading `Clock::now()` per dispatch keeps the open-loop
+    // schedule anchored to the shared run start, never to this worker's own progress.
+    const auto is_due = [&](std::size_t global_index) {
+      if (!paced || !scenario.arrival_rate_rps.has_value()) {
+        return true;
+      }
+      const auto offset = std::chrono::duration<double>(
+          static_cast<double>(global_index) / *scenario.arrival_rate_rps);
+      return Clock::now() >=
+             phase_start + std::chrono::duration_cast<Clock::duration>(offset);
+    };
+
+    while (!result.failed) {
+      // Dispatch: only while this worker has a free slot, and (when paced) only once the
+      // request's globally scheduled depart time has passed. `started_at` is read here, so
+      // queueing behind the concurrency limit never leaks into TTFT.
+      while (next_local < phase_local_count && active < quota) {
+        const std::size_t global_index = shard_index(worker_index, next_local, workers);
+        if (!is_due(global_index)) {
+          break;
+        }
+        CURL* handle = nullptr;
+        if (!idle_handles.empty()) {
+          handle = idle_handles.back();
+          idle_handles.pop_back();
+          curl_easy_reset(handle);
+        } else {
+          handle = curl_easy_init();
+        }
+        if (handle == nullptr) {
+          result.failed = true;
+          result.failure = "curl_easy_init failed";
+          break;
+        }
+        Transfer& transfer = transfers[next_local];
+        transfer.index = global_index;
+        transfer.started_at = Clock::now();
+        configure_handle(handle, options, phase_bodies[global_index], headers, transfer);
+        if (curl_multi_add_handle(multi, handle) != CURLM_OK) {
+          curl_easy_cleanup(handle);
+          result.failed = true;
+          result.failure = "curl_multi_add_handle failed";
+          break;
+        }
+        handles[next_local] = handle;
+        ++next_local;
+        ++active;
+        if (++dispatched_since_perform >= kPerformEvery) {
+          dispatched_since_perform = 0;
+          int in_flight = 0;
+          curl_multi_perform(multi, &in_flight);
+        }
+      }
+      if (result.failed) {
+        break;
+      }
+      if (next_local >= phase_local_count && active == 0) {
+        break;
+      }
+
+      int running = 0;
+      curl_multi_perform(multi, &running);
+
+      // Reap every completion, mapping it to its RequestRecord.
+      int queued = 0;
+      while (CURLMsg* message = curl_multi_info_read(multi, &queued)) {
+        if (message->msg != CURLMSG_DONE) {
+          continue;
+        }
+        CURL* handle = message->easy_handle;
+        void* private_ptr = nullptr;
+        curl_easy_getinfo(handle, CURLINFO_PRIVATE, &private_ptr);
+        auto* transfer = static_cast<Transfer*>(private_ptr);
+        long status = 0;
+        curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+        finish_transfer(*transfer, message->data.result, status,
+                        phase_records[transfer->index]);
         curl_multi_remove_handle(multi, handle);
-        curl_easy_cleanup(handle);
+        handles[(transfer->index - worker_index) / workers] = nullptr;
+        idle_handles.push_back(handle);
+        --active;
       }
-    }
-    for (CURL* handle : idle_handles) {
-      curl_easy_cleanup(handle);
-    }
-    curl_multi_cleanup(multi);
-    curl_slist_free_all(headers);
-  };
-
-  std::size_t next_local = 0;
-  long long active = 0;
-  std::size_t dispatched_since_perform = 0;
-
-  // Is the globally scheduled depart time of `global_index` already reached? Unpaced runs
-  // are always due. Reading `Clock::now()` per dispatch keeps the open-loop schedule
-  // anchored to the shared run start, never to this worker's own progress.
-  const auto is_due = [&](std::size_t global_index) {
-    if (!scenario.arrival_rate_rps.has_value()) {
-      return true;
-    }
-    const auto offset = std::chrono::duration<double>(
-        static_cast<double>(global_index) / *scenario.arrival_rate_rps);
-    return Clock::now() >= start + std::chrono::duration_cast<Clock::duration>(offset);
-  };
-
-  while (!result.failed) {
-    // Dispatch: only while this worker has a free slot, and (when paced) only once the
-    // request's globally scheduled depart time has passed. `started_at` is read here, so
-    // queueing behind the concurrency limit never leaks into TTFT.
-    while (next_local < local_count && active < quota) {
-      const std::size_t global_index = shard_index(worker_index, next_local, workers);
-      if (!is_due(global_index)) {
+      if (next_local >= phase_local_count && active == 0) {
         break;
       }
-      CURL* handle = nullptr;
-      if (!idle_handles.empty()) {
-        handle = idle_handles.back();
-        idle_handles.pop_back();
-        curl_easy_reset(handle);
-      } else {
-        handle = curl_easy_init();
-      }
-      if (handle == nullptr) {
-        result.failed = true;
-        result.failure = "curl_easy_init failed";
-        break;
-      }
-      Transfer& transfer = transfers[next_local];
-      transfer.index = global_index;
-      transfer.started_at = Clock::now();
-      configure_handle(handle, options, bodies[global_index], headers, transfer);
-      if (curl_multi_add_handle(multi, handle) != CURLM_OK) {
-        curl_easy_cleanup(handle);
-        result.failed = true;
-        result.failure = "curl_multi_add_handle failed";
-        break;
-      }
-      handles[next_local] = handle;
-      ++next_local;
-      ++active;
-      if (++dispatched_since_perform >= kPerformEvery) {
-        dispatched_since_perform = 0;
-        int in_flight = 0;
-        curl_multi_perform(multi, &in_flight);
-      }
-    }
-    if (result.failed) {
-      break;
-    }
-    if (next_local >= local_count && active == 0) {
-      break;
-    }
 
-    int running = 0;
-    curl_multi_perform(multi, &running);
-
-    // Reap every completion, mapping it to its RequestRecord.
-    int queued = 0;
-    while (CURLMsg* message = curl_multi_info_read(multi, &queued)) {
-      if (message->msg != CURLMSG_DONE) {
+      // A freed slot with a due request must be dispatched now, not after an event-loop
+      // sleep: when a whole wave completes at once the multi handle has no live sockets and
+      // curl_multi_poll would block for the full kMaxWaitMs before the next wave starts.
+      if (next_local < phase_local_count && active < quota &&
+          is_due(shard_index(worker_index, next_local, workers))) {
         continue;
       }
-      CURL* handle = message->easy_handle;
-      void* private_ptr = nullptr;
-      curl_easy_getinfo(handle, CURLINFO_PRIVATE, &private_ptr);
-      auto* transfer = static_cast<Transfer*>(private_ptr);
-      long status = 0;
-      curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
-      finish_transfer(*transfer, message->data.result, status, records[transfer->index]);
-      curl_multi_remove_handle(multi, handle);
-      handles[(transfer->index - worker_index) / workers] = nullptr;
-      idle_handles.push_back(handle);
-      --active;
-    }
-    if (next_local >= local_count && active == 0) {
-      break;
+
+      long wait_ms = kMaxWaitMs;
+      if (paced && next_local < phase_local_count && scenario.arrival_rate_rps.has_value() &&
+          active < quota) {
+        const std::size_t global_index = shard_index(worker_index, next_local, workers);
+        const double due_s = static_cast<double>(global_index) / *scenario.arrival_rate_rps -
+                             std::chrono::duration<double>(Clock::now() - phase_start).count();
+        wait_ms = due_s <= 0.0 ? 0 : static_cast<long>(std::ceil(due_s * 1000.0));
+      }
+      long suggested_ms = kMaxWaitMs;
+      if (curl_multi_timeout(multi, &suggested_ms) == CURLM_OK && suggested_ms >= 0) {
+        wait_ms = std::min(wait_ms, suggested_ms);
+      }
+      wait_ms = std::clamp(wait_ms, 0L, kMaxWaitMs);
+      int ready = 0;
+      curl_multi_poll(multi, nullptr, 0, static_cast<int>(wait_ms), &ready);
     }
 
-    // A freed slot with a due request must be dispatched now, not after an event-loop
-    // sleep: when a whole wave completes at once the multi handle has no live sockets and
-    // curl_multi_poll would block for the full kMaxWaitMs before the next wave starts.
-    if (next_local < local_count && active < quota &&
-        is_due(shard_index(worker_index, next_local, workers))) {
-      continue;
+    if (result.failed) {
+      for (CURL* handle : handles) {
+        if (handle != nullptr) {
+          curl_multi_remove_handle(multi, handle);
+          curl_easy_cleanup(handle);
+        }
+      }
     }
+  };
 
-    long wait_ms = kMaxWaitMs;
-    if (next_local < local_count && scenario.arrival_rate_rps.has_value() && active < quota) {
-      const std::size_t global_index = shard_index(worker_index, next_local, workers);
-      const double due_s = static_cast<double>(global_index) / *scenario.arrival_rate_rps -
-                           std::chrono::duration<double>(Clock::now() - start).count();
-      wait_ms = due_s <= 0.0 ? 0 : static_cast<long>(std::ceil(due_s * 1000.0));
-    }
-    long suggested_ms = kMaxWaitMs;
-    if (curl_multi_timeout(multi, &suggested_ms) == CURLM_OK && suggested_ms >= 0) {
-      wait_ms = std::min(wait_ms, suggested_ms);
-    }
-    wait_ms = std::clamp(wait_ms, 0L, kMaxWaitMs);
-    int ready = 0;
-    curl_multi_poll(multi, nullptr, 0, static_cast<int>(wait_ms), &ready);
+  // Warmup: same worker threads, same curl_multi and same connection cache. Records and
+  // timings are discarded; only the completion boundary matters.
+  if (!result.failed && warmup_local_count > 0) {
+    const Clock::time_point warmup_start = Clock::now();
+    run_phase(warmup_bodies, warmup_records, warmup_local_count, warmup_start, false);
   }
 
-  cleanup();
-}
+  // Align all workers after warmup; the last arrival captures the shared measured start.
+  const Clock::time_point measured_start = gate.wait();
 
-// Run one batch (warmup or measured) across the sharded workers. Returns the elapsed
-// seconds from just before thread launch until all workers join, or nullopt on failure.
-std::optional<double> execute_batch(const ScenarioConfig& scenario,
-                                    const RequestOptions& options,
-                                    const std::vector<std::string>& bodies,
-                                    std::size_t total, long long max_concurrency,
-                                    std::vector<RequestRecord>& records,
-                                    std::string& failure) {
-  const ShardPlan plan = plan_shards(total, max_concurrency, resolve_requested_workers());
-  std::vector<WorkerResult> results(plan.workers);
-  std::vector<std::thread> threads;
-  threads.reserve(plan.workers);
+  if (!result.failed && local_count > 0) {
+    run_phase(bodies, records, local_count, measured_start, true);
+  }
 
-  const auto start = Clock::now();
-  try {
-    for (std::size_t index = 0; index < plan.workers; ++index) {
-      const long long quota = plan.quotas[index];
-      threads.emplace_back([&, index, quota]() {
-        run_worker(index, quota, scenario, options, bodies, records, plan.workers, total, start,
-                   results[index]);
-      });
-    }
-  } catch (const std::system_error& exception) {
-    for (std::thread& thread : threads) {
-      thread.join();
-    }
-    failure = std::string("cannot start worker thread: ") + exception.what();
-    return std::nullopt;
+  for (CURL* handle : idle_handles) {
+    curl_easy_cleanup(handle);
   }
-  for (std::thread& thread : threads) {
-    thread.join();
-  }
-  const double duration_s = std::chrono::duration<double>(Clock::now() - start).count();
-
-  for (std::size_t index = 0; index < results.size(); ++index) {
-    if (!results[index].failed) {
-      continue;
-    }
-    failure = plan.workers > 1 ? "worker " + std::to_string(index) + ": " + results[index].failure
-                               : results[index].failure;
-    return std::nullopt;
-  }
-  return duration_s;
+  curl_multi_cleanup(multi);
+  curl_slist_free_all(headers);
 }
 
 }  // namespace
@@ -610,37 +658,55 @@ std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
     return std::nullopt;
   }
 
-  if (scenario.warmup_requests > 0) {
-    const std::size_t warmup_total = static_cast<std::size_t>(scenario.warmup_requests);
-    std::vector<std::string> warmup_bodies;
-    warmup_bodies.reserve(warmup_total);
-    for (const std::string& prompt : generate_warmup_prompts(scenario)) {
-      warmup_bodies.push_back(build_request_body(scenario, prompt));
-    }
-    // Warmup is unpaced, bounded by max_concurrency, and its records and timing are
-    // discarded before the measured window begins.
-    ScenarioConfig warmup_scenario = scenario;
-    warmup_scenario.arrival_rate_rps.reset();
-    std::vector<RequestRecord> warmup_records(warmup_total);
-    std::string failure;
-    if (!execute_batch(warmup_scenario, options, warmup_bodies, warmup_total, max_concurrency,
-                       warmup_records, failure)
-             .has_value()) {
-      sink.message = failure;
-      return std::nullopt;
-    }
+  const std::size_t warmup_total =
+      static_cast<std::size_t>(scenario.warmup_requests);
+  std::vector<std::string> warmup_bodies;
+  warmup_bodies.reserve(warmup_total);
+  for (const std::string& prompt : generate_warmup_prompts(scenario)) {
+    warmup_bodies.push_back(build_request_body(scenario, prompt));
   }
-
+  std::vector<RequestRecord> warmup_records(warmup_total);
   std::vector<RequestRecord> records(total);
-  std::string failure;
-  const auto duration_s = execute_batch(scenario, options, bodies, total, max_concurrency,
-                                        records, failure);
-  if (!duration_s.has_value()) {
-    sink.message = failure;
+
+  const ShardPlan plan = plan_shards(total, max_concurrency, resolve_requested_workers());
+  StartGate gate;
+  gate.expected = plan.workers;
+  std::vector<WorkerResult> results(plan.workers);
+  std::vector<std::thread> threads;
+  threads.reserve(plan.workers);
+
+  try {
+    for (std::size_t index = 0; index < plan.workers; ++index) {
+      const long long quota = plan.quotas[index];
+      threads.emplace_back([&, index, quota]() {
+        run_worker(index, quota, scenario, options, warmup_bodies, bodies, warmup_records,
+                   records, plan.workers, warmup_total, total, gate, results[index]);
+      });
+    }
+  } catch (const std::system_error& exception) {
+    gate.abort_to(threads.size());
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+    sink.message = std::string("cannot start worker thread: ") + exception.what();
+    return std::nullopt;
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  const double duration_s = std::chrono::duration<double>(Clock::now() - gate.start).count();
+
+  for (std::size_t index = 0; index < results.size(); ++index) {
+    if (!results[index].failed) {
+      continue;
+    }
+    sink.message = plan.workers > 1
+                       ? "worker " + std::to_string(index) + ": " + results[index].failure
+                       : results[index].failure;
     return std::nullopt;
   }
 
-  return aggregate_report(scenario.name, target_url, records, *duration_s);
+  return aggregate_report(scenario.name, target_url, records, duration_s);
 }
 
 }  // namespace infer_bench

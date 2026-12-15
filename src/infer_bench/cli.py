@@ -1,6 +1,6 @@
-"""CLI entrypoint for infer-bench (T03).
+"""CLI entrypoint for infer-bench (T03 + V2B).
 
-Implements the three subcommands from SPEC §4 (``mock`` / ``run`` / ``compare``).
+Implements the subcommands from SPEC §4 & §7 (``engines`` / ``mock`` / ``run`` / ``compare``).
 
 Exit-code contract:
 
@@ -31,8 +31,17 @@ from infer_bench.compare import (
     TTFT_P95_KEY,
     compare_reports,
 )
+from infer_bench.engines import (
+    MOCK_ENGINE_CHOICES,
+    RUN_ENGINE_CHOICES,
+    EngineExecutionError,
+    EngineUnavailableError,
+    discover_engines,
+    resolve_engine,
+    run_with_engine,
+    serve_mock_subprocess,
+)
 from infer_bench.mock_server import MockSSEServer
-from infer_bench.runner import run_benchmark
 from infer_bench.scenario import load_scenario
 from infer_bench.schemas import (
     BenchmarkReport,
@@ -74,7 +83,21 @@ def build_parser() -> argparse.ArgumentParser:
         prog="infer-bench",
         description="Load-test an OpenAI-compatible streaming endpoint and gate SLO regressions.",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True, metavar="{mock,run,compare}")
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, metavar="{engines,mock,run,compare}"
+    )
+
+    engines = subparsers.add_parser(
+        "engines",
+        help="inspect available benchmark and mock engines",
+        description="List supported engines and their availability.",
+    )
+    engines.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print engine availability as JSON",
+    )
 
     mock = subparsers.add_parser(
         "mock", help="start the deterministic local mock SSE server", description="Mock server."
@@ -101,12 +124,34 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="drop the stream after N tokens (default: off)",
     )
+    mock.add_argument(
+        "--engine",
+        choices=MOCK_ENGINE_CHOICES,
+        default="python",
+        help="mock server engine (default: python)",
+    )
+    mock.add_argument(
+        "--engine-bin",
+        default=None,
+        help="explicit path to a native mock engine binary",
+    )
 
     run = subparsers.add_parser("run", help="run a load test from a YAML scenario")
     run.add_argument("--scenario", required=True, help="path to the scenario YAML file")
     run.add_argument("--target", required=True, help="base URL of the target server")
     run.add_argument("--out", required=True, help="path of the JSON report to write")
     run.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    run.add_argument(
+        "--engine",
+        choices=RUN_ENGINE_CHOICES,
+        default="python",
+        help="benchmark engine (default: python)",
+    )
+    run.add_argument(
+        "--engine-bin",
+        default=None,
+        help="explicit path to a native run engine binary",
+    )
 
     compare = subparsers.add_parser("compare", help="gate a candidate report against a baseline")
     compare.add_argument("baseline", help="baseline report JSON")
@@ -150,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_usage(sys.stderr)
         return _fail(str(exc))
 
+    if args.command == "engines":
+        return _cmd_engines(args)
     if args.command == "mock":
         return _cmd_mock(args)
     if args.command == "run":
@@ -160,6 +207,33 @@ def main(argv: list[str] | None = None) -> int:
 def _fail(message: str) -> int:
     print(f"infer-bench: error: {message}", file=sys.stderr)
     return EXIT_RUNTIME_ERROR
+
+
+# --------------------------------------------------------------------------- engines
+
+
+def _cmd_engines(args: argparse.Namespace) -> int:
+    engines = discover_engines()
+    if args.as_json:
+        print(json.dumps([engine.to_dict() for engine in engines], indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    print(f"{'engine':<10}{'status':<14}{'modes':<12}{'source':<12}detail")
+    print("-" * _RULE_WIDTH)
+    for engine in engines:
+        status = "available" if engine.available else "unavailable"
+        modes = ",".join(engine.modes)
+        source = engine.source or "-"
+        if engine.executable:
+            detail = engine.executable
+        elif engine.available:
+            detail = "in-process"
+        elif engine.build_hint:
+            detail = f"build: {engine.build_hint}"
+        else:
+            detail = "-"
+        print(f"{engine.name:<10}{status:<14}{modes:<12}{source:<12}{detail}")
+    return EXIT_OK
 
 
 # --------------------------------------------------------------------------- mock
@@ -179,13 +253,36 @@ def _mock_config(args: argparse.Namespace) -> MockConfig:
 
 
 def _cmd_mock(args: argparse.Namespace) -> int:
+    config = _mock_config(args)
+    require_fault_injection = (
+        config.fail_rate != 0.0 or config.disconnect_after_tokens is not None
+    )
     try:
-        asyncio.run(_serve_mock(_mock_config(args)))
-    except KeyboardInterrupt:
-        # Ctrl+C is a requested shutdown, not an error.
-        print("infer-bench mock: stopped", file=sys.stderr)
-    except OSError as exc:
-        return _fail(f"cannot serve on {args.host}:{args.port}: {exc}")
+        engine = resolve_engine(
+            args.engine,
+            mode="mock",
+            engine_bin=args.engine_bin,
+            require_fault_injection=require_fault_injection,
+        )
+    except (EngineUnavailableError, ValueError) as exc:
+        return _fail(str(exc))
+
+    if engine.name == "python":
+        try:
+            asyncio.run(_serve_mock(config))
+        except KeyboardInterrupt:
+            # Ctrl+C is a requested shutdown, not an error.
+            print("infer-bench mock: stopped", file=sys.stderr)
+        except OSError as exc:
+            return _fail(f"cannot serve on {args.host}:{args.port}: {exc}")
+        return EXIT_OK
+
+    try:
+        code = serve_mock_subprocess(engine, config)
+    except (EngineUnavailableError, EngineExecutionError, OSError, ValueError) as exc:
+        return _fail(str(exc))
+    if code != EXIT_OK:
+        return _fail(f"mock engine '{engine.name}' exited with code {code}")
     return EXIT_OK
 
 
@@ -217,32 +314,32 @@ async def _serve_mock(config: MockConfig) -> None:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     try:
-        scenario = load_scenario(args.scenario)
+        load_scenario(args.scenario)
     except FileNotFoundError:
         return _fail(f"scenario file not found: {args.scenario}")
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return _fail(f"invalid scenario {args.scenario}: {exc}")
 
     try:
-        report = asyncio.run(run_benchmark(scenario, args.target, api_key=args.api_key))
-    except KeyboardInterrupt:
-        return _fail("benchmark run interrupted before the report was written")
-    except (OSError, ValueError) as exc:
-        return _fail(f"benchmark run failed: {exc}")
+        engine = resolve_engine(args.engine, mode="run", engine_bin=args.engine_bin)
+    except (EngineUnavailableError, ValueError) as exc:
+        return _fail(str(exc))
 
     out_path = Path(args.out)
     try:
-        # ``mkdir(parents=True)`` also creates missing intermediate directories; the
-        # existing-directory case must stay a no-op rather than an error.
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+        report = run_with_engine(
+            engine,
+            scenario_path=args.scenario,
+            target_url=args.target,
+            out_path=out_path,
+            api_key=args.api_key,
         )
-    except OSError as exc:
-        return _fail(f"cannot write report to {args.out}: {exc}")
+    except KeyboardInterrupt:
+        return _fail("benchmark run interrupted before the report was written")
+    except (EngineUnavailableError, EngineExecutionError, OSError, ValueError) as exc:
+        return _fail(f"benchmark run failed: {exc}")
 
-    _print_report_summary(report)
+    _print_report_summary(report, engine_name=engine.name)
     print(f"report written to: {out_path}")
     return EXIT_OK
 
@@ -256,9 +353,13 @@ def _format_stats_row(name: str, stats: LatencyStats | None) -> str:
     )
 
 
-def _print_report_summary(report: BenchmarkReport) -> None:
+def _print_report_summary(
+    report: BenchmarkReport, *, engine_name: str | None = None
+) -> None:
     print("=" * _RULE_WIDTH)
     print(f"{'scenario':<20}{report.scenario}")
+    if engine_name is not None:
+        print(f"{'engine':<20}{engine_name}")
     print(f"{'target':<20}{report.target_url}")
     print(f"{'duration':<20}{report.duration_s:.3f} s")
     print(f"{'requests':<20}{report.total_requests} total, ", end="")

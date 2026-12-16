@@ -126,11 +126,13 @@ uv run infer-bench ci-gate \
 |---|---|---|---|
 | `engines` | 查看 `python` / `rust` / `cpp` 可用状态、模式与路径 | `[--json]` | `0` / `1` |
 | `mock` | 启动确定性本地 Mock SSE 服务端（支持前缀缓存与故障注入） | `[--host] [--port] [--ttft-ms] [--itl-ms] [--output-tokens] [--prefix-factor] [--fail-rate] [--disconnect-after-tokens] [--engine python\|rust\|auto] [--engine-bin]` | `0` / `1` |
-| `run` | 按 YAML 场景压测目标服务并写出 `BenchmarkReport` JSON | `--scenario --target --out [--api-key] [--engine python\|rust\|cpp\|auto] [--engine-bin]` | `0` / `1` |
+| `probe` | 探测真实 OpenAI 兼容或 `llama-server` 目标（`/v1/models` + 可选 `/health`、`/slots`） | `--target [--api-key] [--timeout] [--header "K: V"] [--json]` | `0` / `1` |
+| `run` | 按 YAML 场景压测目标服务并写出 `BenchmarkReport` JSON（支持真实 JSONL 数据集与逐请求 Trace） | `--scenario --target --out [--api-key] [--engine] [--dataset] [--dataset-bucket] [--trace-out] [--temperature] [--cache-prompt\|--no-cache-prompt] [--ttft-mode]` | `0` / `1` |
 | `compare` | 对比基线与候选 JSON 报告并做相对 SLO 回归门禁 | `baseline candidate [--max-ttft-p95-pct] [--max-itl-p95-pct] [--max-throughput-drop-pct] [--max-error-rate]` | `0` / `2` / `1` |
 | `suite` | 按 YAML 矩阵编排多引擎 × 多场景 × 多轮中位数与可选基线门禁，输出 `summary.json` 与 `report.md` | `--config --out-dir [--target] [--api-key]` | `0` / `2` / `1` |
 | `sweep` | 按递增并发阶梯压测，评估绝对 SLO 上限并定位 `max_safe_concurrency` 与 `peak_safe_tok_s` | `--scenario --target --concurrencies --out-dir [--engine] [--engine-bin] [--api-key] [--max-ttft-p95-ms] [--max-itl-p95-ms] [--max-e2e-p95-ms] [--max-error-rate] [--stop-on-violation]` | `0` / `2` / `1` |
-| `report` | 将 `run` / `suite` / `sweep` JSON 渲染为零外链单文件 HTML5 + 内联 SVG 战报 | `--input --out [--title] [--api-key]` | `0` / `1` |
+| `parity` | 将真实压测 Trace 喂给 `llm_server` 无头模拟器回放，生成 Real vs Sim 对账报告与可选 HTML 战报 | `(--trace \| --step c=trace.json...) --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
+| `report` | 将 `run` / `suite` / `sweep` / `parity` JSON 渲染为零外链单文件 HTML5 + 内联 SVG 战报 | `--input --out [--trace] [--title] [--api-key]` | `0` / `1` |
 | `ci-gate` | 解析 `compare` / `suite` / `sweep` JSON，导出 JUnit XML 与 GitHub Actions Markdown 摘要 | `--input [--junit-out] [--markdown-out] [--api-key] [--json]` | `0` / `2` / `1` |
 
 ### 内置压测与红队脚本
@@ -140,6 +142,7 @@ uv run infer-bench ci-gate \
 | `scripts/v1_arena.py` | 多轮中位数高并发竞技场（macOS 下自动采集峰值 RSS） | `uv run python scripts/v1_arena.py --label rust --rounds 3 --scenario scenarios/v1_high_conc.yaml engines/rust/target/release/infer-bench-rs` |
 | `scripts/v3_chaos_arena.py` | 跨引擎混沌对抗测试（UTF-8 拆包粘包、429/503 风暴、中途断流/畸形帧、预热与自定义头） | `uv run python scripts/v3_chaos_arena.py --engines python,rust,cpp` |
 | `scripts/v6_e2e_redteam.py` | 端到端安全与契约红队审计（密钥防泄漏、恶意配置拦截、sweep 拐点契约、CI 门禁回环） | `uv run python scripts/v6_e2e_redteam.py` |
+| `scripts/v7_sim_parity_audit.py` | V7 Real-vs-Sim 联调契约红队审计（缺失 token fail-closed、`simulated` 标签强校验、数学与脱敏不变量） | `uv run python scripts/v7_sim_parity_audit.py` |
 
 ## 对接真实推理服务
 

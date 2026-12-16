@@ -75,12 +75,17 @@
 | [V6B-claude-dataset.md](V6B-claude-dataset.md) | Claude Code（`v4.1-flash-fast[1m]`） | `feat/v6b-claude-dataset` | `dataset.py` 真实 JSONL 负载集采样与思维链拆分 | 9.4 | `done`（已合入 `main`） |
 | [V6C-codex-ci-redteam.md](V6C-codex-ci-redteam.md) | Codex CLI（`v4.1-flash-fast`） | `feat/v6c-codex-ci-redteam` | `ci_gate.py` JUnit/GitHub 门禁与 `v6_e2e_redteam.py` | 9.8 | `done`（已合入 + 挂接 `infer-bench ci-gate`） |
 
-## v7 · 真实模型接入 × `llm_server` 联动对账（标准非 `fast` 模型，三线零冲突并行）
+## v7 · 真实模型接入 × `llm_server` 联动对账（标准非 `fast` 模型，三线零冲突并行，已总装上 `main`）
 
-> 前置已完成：`/Users/yunni/Projects/llm_server/src/cli/replay.ts`（+ `test/replay.test.ts`，`pnpm check` 115 全绿）以及 `SPEC.md` §12、`schemas.py`、`tests/acceptance/test_v7_acceptance.py` 锁定契约。
+> 前置已完成：`/Users/yunni/Projects/llm_server/src/cli/replay.ts`（`9e8061c`，`pnpm check` 115/115 全绿）以及 `SPEC.md` §12、`schemas.py`、`tests/acceptance/test_v7_acceptance.py` 锁定契约。
 
-| 任务单 | 负责 Agent（禁用 `fast`） | 分支名 | 专属交付 | 状态 |
-|---|---|---|---|---|
-| [V7A-claude-real-target.md](V7A-claude-real-target.md) | Claude Code（标准主力模型） | `feat/v7a-claude-real-target` | `real_target.py` 真实目标探活、`llama-server` 托管、数据集直通与逐请求 Trace | `ready` |
-| [V7B-codex-sim-bridge.md](V7B-codex-sim-bridge.md) | Codex CLI（标准主力模型） | `feat/v7b-codex-sim-bridge` | `sim_bridge.py` `llm_server` 回放桥、Real vs Sim 对账与 `v7_sim_parity_audit.py` | `ready` |
-| [V7C-pi-parity-dashboard.md](V7C-pi-parity-dashboard.md) | `pi`（标准主力模型） | `feat/v7c-pi-parity-dashboard` | `parity_dashboard.py` Real vs Sim 单次/阶梯离线 HTML/SVG 战报 | `ready` |
+| 任务单 | 负责 Agent（`opencode-go/deepseek-v4.1-flash`，非 `fast`） | 分支名 | 耗时 | 专属交付 | 专项测试 | 评分 | 状态 |
+|---|---|---|---:|---|---:|---:|---|
+| [V7A-claude-real-target.md](V7A-claude-real-target.md) | Claude Code | `feat/v7a-claude-real-target` | ~11.8 min | `real_target.py` 真实目标探活、`llama-server` 托管、数据集直通与逐请求 Trace | 9/9 | 9.5 | `done`（已合入 + 挂接 `probe`/`run`） |
+| [V7B-codex-sim-bridge.md](V7B-codex-sim-bridge.md) | Codex CLI | `feat/v7b-codex-sim-bridge` | ~20.8 min | `sim_bridge.py` `llm_server` 回放桥、Real vs Sim 对账与 `v7_sim_parity_audit.py` | 15/15 + 4/4 | **9.8** | `done`（已合入 + 挂接 `parity`） |
+| [V7C-pi-parity-dashboard.md](V7C-pi-parity-dashboard.md) | `pi` | `feat/v7c-pi-parity-dashboard` | ~4.7 min | `parity_dashboard.py` Real vs Sim 单次/阶梯离线 HTML/SVG 战报 | 14/14 | 9.6 | `done`（已合入 + `report` 自动路由） |
+
+### v7 本机真机联调实测摘要（Apple M5 / `llama-server` v1.1.1 / `Qwen2.5-0.5B-Instruct Q4_K_M` vs `llm_server` `measured-m5-q4-0.5b`）
+- **单流校准对齐（`c=1`）**：实测 `212.1 tok/s` / `TTFT P95 28.3 ms` vs 模拟 `210.6 tok/s`（`-0.7%`） / `27.3 ms`（`-3.7%`），`makespan` 偏差仅 `+0.7%`。
+- **并发阶梯偏差暴露（`c=1..16`）**：随并发升至 `2/4/8/16`，模拟相对实测吞吐偏差由 `-0.7%` 递增至 `+28.9% / +41.0% / +50.0% / +58.1%`（实测 `c=8→16` 吞吐仅微增 `548→590 tok/s`，`TTFT P95` 与 `TPOT P50` 翻倍至 `275 ms` / `19.0 ms`），量化暴露真实 prefill/decode 交错抢占开销。
+- **真实客户端前缀缓存加速（`c=1`，6 请求）**：`cache_prompt=False` `TTFT P50 = 48.31 ms` → `cache_prompt=True` `TTFT P50 = 17.91 ms`（**2.70× 加速 / -62.9%**，`cached_tokens = 285..462`）。

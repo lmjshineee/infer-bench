@@ -832,11 +832,16 @@ async def _run_guarded(
     timeout: aiohttp.ClientTimeout,
     *,
     request_id: str,
-    arrival_offset_ms: float,
+    benchmark_started: float | None,
     prefix_group: str | None,
     ttft_mode: TtftMode,
 ) -> RequestTraceRecord:
     async with semaphore:
+        arrival_offset_ms = (
+            max(0.0, (time.perf_counter() - benchmark_started) * 1000.0)
+            if benchmark_started is not None
+            else 0.0
+        )
         try:
             return await _stream_once(
                 session,
@@ -1003,10 +1008,18 @@ async def run_real_benchmark(
         if not sample_list:
             raise ValueError("samples must not be empty")
         validated_samples = [_validate_sample(sample) for sample in sample_list]
+        seen_request_ids: set[str] = set()
         for sample in validated_samples:
+            candidate_id = sample.sample_id
+            if candidate_id in seen_request_ids:
+                suffix = 2
+                while f"{candidate_id}#{suffix}" in seen_request_ids:
+                    suffix += 1
+                candidate_id = f"{candidate_id}#{suffix}"
+            seen_request_ids.add(candidate_id)
             main_planned.append(
                 _PlannedRequest(
-                    request_id=sample.sample_id,
+                    request_id=candidate_id,
                     messages=_sample_messages(sample),
                     prefix_group=sample.prefix_group,
                 )
@@ -1084,7 +1097,7 @@ async def run_real_benchmark(
                             headers,
                             timeout,
                             request_id=plan.request_id,
-                            arrival_offset_ms=0.0,
+                            benchmark_started=None,
                             prefix_group=plan.prefix_group,
                             ttft_mode=ttft_mode,
                         )
@@ -1103,8 +1116,6 @@ async def run_real_benchmark(
                     await asyncio.sleep(delay)
             elif index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
                 await asyncio.sleep(0)
-            dispatched_at = time.perf_counter()
-            arrival_offset_ms = (dispatched_at - benchmark_started) * 1000.0
             tasks.append(
                 asyncio.create_task(
                     _run_guarded(
@@ -1115,7 +1126,7 @@ async def run_real_benchmark(
                         headers,
                         timeout,
                         request_id=plan.request_id,
-                        arrival_offset_ms=arrival_offset_ms,
+                        benchmark_started=benchmark_started,
                         prefix_group=plan.prefix_group,
                         ttft_mode=ttft_mode,
                     )

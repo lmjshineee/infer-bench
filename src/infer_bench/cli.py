@@ -1,7 +1,8 @@
-"""CLI entrypoint for infer-bench (T03 + V2B + V4 + V5 + V6).
+"""CLI entrypoint for infer-bench (T03 + V2B + V4 + V5 + V6 + V7).
 
-Implements the subcommands from SPEC §4, §7, §9, §10 & §11
-(``engines`` / ``mock`` / ``run`` / ``compare`` / ``suite`` / ``sweep`` / ``report`` / ``ci-gate``).
+Implements the subcommands from SPEC §4, §7, §9, §10, §11 & §12
+(``engines`` / ``mock`` / ``probe`` / ``run`` / ``compare`` / ``suite`` / ``sweep`` /
+``parity`` / ``report`` / ``ci-gate``).
 
 Exit-code contract:
 
@@ -34,6 +35,7 @@ from infer_bench.compare import (
     compare_reports,
 )
 from infer_bench.dashboard import write_dashboard_html
+from infer_bench.dataset import load_jsonl_dataset, sample_dataset
 from infer_bench.engines import (
     MOCK_ENGINE_CHOICES,
     RUN_ENGINE_CHOICES,
@@ -45,6 +47,13 @@ from infer_bench.engines import (
     serve_mock_subprocess,
 )
 from infer_bench.mock_server import MockSSEServer
+from infer_bench.parity_dashboard import detect_parity_report, write_parity_html
+from infer_bench.real_target import (
+    load_trace,
+    probe_target,
+    run_real_benchmark,
+    write_trace,
+)
 from infer_bench.scenario import load_scenario
 from infer_bench.schemas import (
     BenchmarkReport,
@@ -52,7 +61,17 @@ from infer_bench.schemas import (
     CompareRules,
     LatencyStats,
     MockConfig,
+    ParityRules,
     SweepSloRules,
+    TraceProvenance,
+)
+from infer_bench.sim_bridge import (
+    build_ladder_parity_report,
+    build_single_parity_report,
+    render_parity_markdown,
+    run_llm_server_replay,
+    trace_to_sim_requests,
+    write_parity_artifacts,
 )
 from infer_bench.suite import load_suite, render_suite_markdown, run_suite
 from infer_bench.sweep import parse_concurrencies, render_sweep_markdown, run_sweep
@@ -92,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{engines,mock,run,compare,suite,sweep,report,ci-gate}",
+        metavar="{engines,mock,probe,run,compare,suite,sweep,parity,report,ci-gate}",
     )
 
     engines = subparsers.add_parser(
@@ -144,6 +163,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit path to a native mock engine binary",
     )
 
+    probe = subparsers.add_parser(
+        "probe",
+        help="probe an OpenAI-compatible or llama-server target endpoint",
+        description="Inspect /v1/models and optional /health & /slots on a target server.",
+    )
+    probe.add_argument("--target", required=True, help="base URL of the target server")
+    probe.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    probe.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="probe timeout in seconds (default: 5.0)",
+    )
+    probe.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        help="extra HTTP header in 'Name: Value' format (repeatable)",
+    )
+    probe.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print TargetInfo as JSON",
+    )
+
     run = subparsers.add_parser("run", help="run a load test from a YAML scenario")
     run.add_argument("--scenario", required=True, help="path to the scenario YAML file")
     run.add_argument("--target", required=True, help="base URL of the target server")
@@ -159,6 +204,45 @@ def build_parser() -> argparse.ArgumentParser:
         "--engine-bin",
         default=None,
         help="explicit path to a native run engine binary",
+    )
+    run.add_argument(
+        "--dataset",
+        default=None,
+        help="optional JSONL dataset path (OpenAI/ShareGPT/prompt); uses real_target runner",
+    )
+    run.add_argument(
+        "--dataset-bucket",
+        choices=("short", "medium", "long"),
+        default=None,
+        help="optional prompt length bucket filter when --dataset is set",
+    )
+    run.add_argument(
+        "--shared-prefix",
+        default="",
+        help="shared prefix string injected according to scenario.shared_prefix_ratio",
+    )
+    run.add_argument(
+        "--trace-out",
+        default=None,
+        help="optional output path for per-request BenchmarkTrace JSON (for llm_server parity)",
+    )
+    run.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="optional sampling temperature forwarded in request JSON (e.g. 0.0)",
+    )
+    run.add_argument(
+        "--cache-prompt",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="explicitly pass cache_prompt true/false in request JSON (for llama-server)",
+    )
+    run.add_argument(
+        "--ttft-mode",
+        choices=("first_non_empty", "content_only"),
+        default=None,
+        help="TTFT trigger rule in real_target mode (default: first_non_empty)",
     )
 
     compare = subparsers.add_parser("compare", help="gate a candidate report against a baseline")
@@ -259,13 +343,97 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop after the first failing step when higher steps remain",
     )
 
+    parity = subparsers.add_parser(
+        "parity",
+        help="replay real trace(s) through llm_server and generate a Real-vs-Sim parity report",
+        description="Compare measured real-model traces against llm_server headless simulations.",
+    )
+    parity.add_argument(
+        "--trace",
+        default=None,
+        help="path to a single BenchmarkTrace JSON file (mutually exclusive with --step)",
+    )
+    parity.add_argument(
+        "--step",
+        action="append",
+        default=[],
+        help="ladder step mapping '<concurrency>=<trace.json>' (repeatable)",
+    )
+    parity.add_argument(
+        "--llm-server-dir",
+        required=True,
+        help="path to the local llm_server repository containing src/cli/replay.ts",
+    )
+    parity.add_argument("--out-dir", required=True, help="directory for parity.json and parity.md")
+    parity.add_argument(
+        "--profile",
+        default="measured-m5-q4-0.5b",
+        help="llm_server cost profile id (default: measured-m5-q4-0.5b)",
+    )
+    parity.add_argument(
+        "--max-batch",
+        type=int,
+        default=8,
+        help="llm_server engine.maxBatchSize (default: 8)",
+    )
+    parity.add_argument(
+        "--prefill-chunk",
+        type=int,
+        default=512,
+        help="llm_server engine.prefillChunkSize (default: 512)",
+    )
+    parity.add_argument(
+        "--max-batched-tokens",
+        type=int,
+        default=4096,
+        help="llm_server engine.maxNumBatchedTokens (default: 4096)",
+    )
+    parity.add_argument(
+        "--kv-blocks",
+        type=int,
+        default=2048,
+        help="llm_server engine.kv.totalBlocks (default: 2048)",
+    )
+    parity.add_argument(
+        "--block-size",
+        type=int,
+        default=16,
+        help="llm_server engine.kv.blockSize (default: 16)",
+    )
+    parity.add_argument(
+        "--default-prefix-tokens",
+        type=int,
+        default=None,
+        help="fallback prefix token count for requests with prefix_group='shared'",
+    )
+    parity.add_argument("--title", default=None, help="optional custom parity report title")
+    parity.add_argument(
+        "--html-out",
+        default=None,
+        help="optional output path to also render standalone HTML/SVG parity dashboard",
+    )
+    parity.add_argument("--api-key", default=None, help="optional secret to redact from outputs")
+    parity.add_argument("--max-makespan-err-pct", type=float, default=None)
+    parity.add_argument("--max-ttft-p50-err-pct", type=float, default=None)
+    parity.add_argument("--max-ttft-p95-err-pct", type=float, default=None)
+    parity.add_argument("--max-tpot-p50-err-pct", type=float, default=None)
+    parity.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
+    parity.add_argument("--max-throughput-err-pct", type=float, default=None)
+
     report = subparsers.add_parser(
         "report",
-        help="render an offline HTML/SVG dashboard from a run, suite, or sweep JSON report",
+        help="render an offline HTML/SVG dashboard from run, suite, sweep, or parity JSON",
         description="Generate a zero-dependency standalone HTML5 + inline SVG report.",
     )
-    report.add_argument("--input", required=True, help="path to run/suite/sweep JSON report")
+    report.add_argument(
+        "--input", required=True, help="path to run/suite/sweep/parity JSON report"
+    )
     report.add_argument("--out", required=True, help="output path for standalone HTML report")
+    report.add_argument(
+        "--trace",
+        default=None,
+        help="optional BenchmarkTrace JSON attached when rendering a parity report",
+    )
     report.add_argument("--title", default=None, help="optional custom page title")
     report.add_argument(
         "--api-key",
@@ -312,7 +480,13 @@ def main(argv: list[str] | None = None) -> int:
         secret = _extract_api_key(effective_argv)
         if effective_argv and effective_argv[0] == "suite":
             return _fail(_redact_api_key(str(exc), secret))
-        if effective_argv and effective_argv[0] in ("sweep", "report", "ci-gate"):
+        if effective_argv and effective_argv[0] in (
+            "sweep",
+            "report",
+            "ci-gate",
+            "probe",
+            "parity",
+        ):
             return _fail(_redact_api_key(_single_line(str(exc)), secret))
         parser.print_usage(sys.stderr)
         return _fail(_redact_api_key(str(exc), secret))
@@ -321,12 +495,16 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_engines(args)
     if args.command == "mock":
         return _cmd_mock(args)
+    if args.command == "probe":
+        return _cmd_probe(args)
     if args.command == "run":
         return _cmd_run(args)
     if args.command == "suite":
         return _cmd_suite(args)
     if args.command == "sweep":
         return _cmd_sweep(args)
+    if args.command == "parity":
+        return _cmd_parity(args)
     if args.command == "report":
         return _cmd_report(args)
     if args.command == "ci-gate":
@@ -439,16 +617,145 @@ async def _serve_mock(config: MockConfig) -> None:
             loop.remove_signal_handler(sig)
 
 
+# --------------------------------------------------------------------------- probe
+
+
+def _parse_header_flags(raw_headers: list[str]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for item in raw_headers:
+        if ":" not in item:
+            raise ValueError(f"invalid --header {item!r}; expected 'Name: Value'")
+        name, value = item.split(":", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name:
+            raise ValueError(f"invalid --header {item!r}; header name must be non-empty")
+        headers[name] = value
+    return headers
+
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    try:
+        headers = _parse_header_flags(list(args.header or []))
+        info = asyncio.run(
+            probe_target(
+                args.target,
+                api_key=args.api_key,
+                extra_headers=headers or None,
+                timeout_s=args.timeout,
+            )
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    if args.as_json:
+        output = json.dumps(info.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        sys.stdout.write(_redact_api_key(output, args.api_key))
+        return EXIT_OK
+
+    lines = [
+        "=" * _RULE_WIDTH,
+        f"{'target':<18}{info.target_url}",
+        f"{'runtime':<18}{info.runtime}",
+        f"{'healthy':<18}{info.healthy}",
+        f"{'models':<18}{', '.join(info.models) if info.models else '-'}",
+    ]
+    if info.slots_total is not None:
+        lines.append(f"{'slots':<18}{info.slots_idle}/{info.slots_total} idle")
+    lines.append("=" * _RULE_WIDTH)
+    sys.stdout.write(_redact_api_key("\n".join(lines) + "\n", args.api_key))
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------------- run
+
+
+def _uses_real_target_mode(args: argparse.Namespace) -> bool:
+    return any(
+        (
+            args.dataset is not None,
+            args.dataset_bucket is not None,
+            bool(args.shared_prefix),
+            args.trace_out is not None,
+            args.temperature is not None,
+            args.cache_prompt is not None,
+            args.ttft_mode is not None,
+        )
+    )
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
     try:
-        load_scenario(args.scenario)
+        scenario = load_scenario(args.scenario)
     except FileNotFoundError:
         return _fail(f"scenario file not found: {args.scenario}")
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return _fail(f"invalid scenario {args.scenario}: {exc}")
+
+    real_mode = _uses_real_target_mode(args)
+    if real_mode:
+        if args.engine != "python" or args.engine_bin is not None:
+            return _fail(
+                "--dataset/--trace-out/--temperature/--cache-prompt/--ttft-mode "
+                "require --engine python (without --engine-bin)"
+            )
+        if args.dataset is None and (args.dataset_bucket is not None or args.shared_prefix):
+            return _fail("--dataset-bucket and --shared-prefix require --dataset")
+
+        samples = None
+        if args.dataset is not None:
+            try:
+                loaded_samples, _summary = load_jsonl_dataset(args.dataset)
+                samples = sample_dataset(
+                    loaded_samples,
+                    count=scenario.num_requests,
+                    seed=scenario.seed,
+                    bucket=args.dataset_bucket,
+                    shared_prefix_ratio=scenario.shared_prefix_ratio,
+                    shared_prefix=args.shared_prefix,
+                )
+            except (OSError, ValueError) as exc:
+                return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+        provenance = TraceProvenance(
+            source="measured",
+            runtime="openai-compatible",
+            model=scenario.model,
+            dataset_path=str(args.dataset) if args.dataset is not None else None,
+            temperature=args.temperature,
+            cache_prompt=args.cache_prompt,
+            ttft_mode=args.ttft_mode or "first_non_empty",
+        )
+        out_path = Path(args.out)
+        try:
+            trace = asyncio.run(
+                run_real_benchmark(
+                    scenario,
+                    args.target,
+                    api_key=args.api_key,
+                    samples=samples,
+                    temperature=args.temperature,
+                    cache_prompt=args.cache_prompt,
+                    ttft_mode=args.ttft_mode or "first_non_empty",
+                    provenance=provenance,
+                )
+            )
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            report_text = json.dumps(trace.report.to_dict(), indent=2, ensure_ascii=False) + "\n"
+            out_path.write_text(_redact_api_key(report_text, args.api_key), encoding="utf-8")
+            if args.trace_out is not None:
+                write_trace(trace, args.trace_out, api_key=args.api_key)
+        except KeyboardInterrupt:
+            return _fail("benchmark run interrupted before the report was written")
+        except (OSError, ValueError, RuntimeError) as exc:
+            detail = _single_line(f"benchmark run failed: {exc}")
+            return _fail(_redact_api_key(detail, args.api_key))
+
+        _print_report_summary(trace.report, engine_name="python (real-target)")
+        print(_redact_api_key(f"report written to: {out_path}", args.api_key))
+        if args.trace_out is not None:
+            print(_redact_api_key(f"trace written to: {args.trace_out}", args.api_key))
+        return EXIT_OK
 
     try:
         engine = resolve_engine(args.engine, mode="run", engine_bin=args.engine_bin)
@@ -756,17 +1063,136 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return EXIT_OK if report.max_safe_concurrency is not None else EXIT_SLO_REGRESSION
 
 
+# --------------------------------------------------------------------------- parity
+
+
+def _parse_parity_steps(raw_steps: list[str]) -> dict[int, Path]:
+    steps: dict[int, Path] = {}
+    for raw in raw_steps:
+        if "=" not in raw:
+            raise ValueError(f"invalid --step {raw!r}; expected '<concurrency>=<trace.json>'")
+        conc_text, path_text = raw.split("=", 1)
+        try:
+            concurrency = int(conc_text.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid concurrency in --step {raw!r}") from exc
+        if concurrency <= 0:
+            raise ValueError(f"concurrency in --step {raw!r} must be positive")
+        if concurrency in steps:
+            raise ValueError(f"duplicate concurrency {concurrency} in --step")
+        trace_path = path_text.strip()
+        if not trace_path:
+            raise ValueError(f"missing trace path in --step {raw!r}")
+        steps[concurrency] = Path(trace_path)
+    return steps
+
+
+def _cmd_parity(args: argparse.Namespace) -> int:
+    has_single = args.trace is not None
+    has_steps = bool(args.step)
+    if has_single == has_steps:
+        return _fail("specify exactly one of --trace <trace.json> or --step <c>=<trace.json>")
+
+    rules = ParityRules(
+        max_makespan_err_pct=args.max_makespan_err_pct,
+        max_ttft_p50_err_pct=args.max_ttft_p50_err_pct,
+        max_ttft_p95_err_pct=args.max_ttft_p95_err_pct,
+        max_tpot_p50_err_pct=args.max_tpot_p50_err_pct,
+        max_e2e_p95_err_pct=args.max_e2e_p95_err_pct,
+        max_throughput_err_pct=args.max_throughput_err_pct,
+    )
+    try:
+        if has_single:
+            trace = load_trace(args.trace)
+            sim_requests = trace_to_sim_requests(
+                trace, default_prefix_tokens=args.default_prefix_tokens
+            )
+            sim_runs = run_llm_server_replay(
+                sim_requests,
+                llm_server_dir=args.llm_server_dir,
+                profile=args.profile,
+                max_batch_size=args.max_batch,
+                prefill_chunk_size=args.prefill_chunk,
+                max_num_batched_tokens=args.max_batched_tokens,
+                kv_blocks=args.kv_blocks,
+                block_size=args.block_size,
+            )
+            report = build_single_parity_report(
+                trace, sim_runs, title=args.title, rules=rules
+            )
+            attached_trace_path: str | Path | None = args.trace
+        else:
+            step_paths = _parse_parity_steps(list(args.step))
+            step_traces = {}
+            step_sim_runs = {}
+            for concurrency, trace_path in sorted(step_paths.items()):
+                trace = load_trace(trace_path)
+                sim_requests = trace_to_sim_requests(
+                    trace, default_prefix_tokens=args.default_prefix_tokens
+                )
+                step_traces[concurrency] = trace
+                step_sim_runs[concurrency] = run_llm_server_replay(
+                    sim_requests,
+                    llm_server_dir=args.llm_server_dir,
+                    profile=args.profile,
+                    max_batch_size=args.max_batch,
+                    prefill_chunk_size=args.prefill_chunk,
+                    max_num_batched_tokens=args.max_batched_tokens,
+                    kv_blocks=args.kv_blocks,
+                    block_size=args.block_size,
+                )
+            report = build_ladder_parity_report(
+                step_traces, step_sim_runs, title=args.title, rules=rules
+            )
+            attached_trace_path = None
+
+        json_path, md_path = write_parity_artifacts(report, args.out_dir, api_key=args.api_key)
+        html_written: Path | None = None
+        if args.html_out is not None:
+            html_written = write_parity_html(
+                json_path,
+                args.html_out,
+                trace_path=attached_trace_path,
+                title=args.title,
+                api_key=args.api_key,
+            )
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    rendered = render_parity_markdown(report, api_key=args.api_key)
+    footer = (
+        f"\nparity json written to: {json_path}"
+        f"\nparity markdown written to: {md_path}\n"
+    )
+    if html_written is not None:
+        footer += f"parity dashboard written to: {html_written}\n"
+    sys.stdout.write(_redact_api_key(rendered.rstrip("\n") + footer, args.api_key))
+    return EXIT_OK if report.passed else EXIT_SLO_REGRESSION
+
+
 # --------------------------------------------------------------------------- report / ci-gate
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
     try:
-        written = write_dashboard_html(
-            args.input,
-            args.out,
-            title=args.title,
-            api_key=args.api_key,
-        )
+        raw_payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if isinstance(raw_payload, dict) and detect_parity_report(raw_payload):
+            written = write_parity_html(
+                args.input,
+                args.out,
+                trace_path=args.trace,
+                title=args.title,
+                api_key=args.api_key,
+            )
+        else:
+            if args.trace is not None:
+                raise ValueError("--trace is only supported when --input is a parity report")
+            written = write_dashboard_html(
+                args.input,
+                args.out,
+                title=args.title,
+                api_key=args.api_key,
+            )
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
     sys.stdout.write(_redact_api_key(f"dashboard written to: {written}\n", args.api_key))

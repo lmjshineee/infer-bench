@@ -1,0 +1,13 @@
+name: v7-llama-qwen05b-real
+model: qwen2.5-0.5b-instruct-q4_k_m
+num_requests: 12
+max_concurrency: 4
+arrival_rate_rps: null
+prompt_chars: 256
+shared_prefix_ratio: 0.5
+max_tokens: 64
+timeout_s: 60.0
+seed: 42
+warmup_requests: 2
+include_usage: true
+extra_headers: {}

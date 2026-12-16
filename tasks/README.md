@@ -50,3 +50,11 @@
 | `rate_limit_429_storm` | PASS | PASS | PASS |
 | `mid_stream_disconnect_and_malformed` | PASS | PASS | PASS |
 | `warmup_and_headers` | PASS | PASS | PASS |
+
+## v4 · 同模（DS 4.1）× 三 Harness 同题盲赛（`infer-bench suite`）
+
+| 选手 Harness | 分支名 | 任务单 | 状态 | 说明 |
+|---|---|---|---|---|
+| `pi` | `feat/v4-pi` | [V4-harness-showdown.md](V4-harness-showdown.md) | `running` | OpenCode DS 4.1，同题盲赛 |
+| Claude Code | `feat/v4-claude` | [V4-harness-showdown.md](V4-harness-showdown.md) | `running` | OpenCode DS 4.1，同题盲赛 |
+| Codex CLI | `feat/v4-codex` | [V4-harness-showdown.md](V4-harness-showdown.md) | `running` | OpenCode DS 4.1，同题盲赛 |

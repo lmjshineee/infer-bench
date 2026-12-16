@@ -184,3 +184,125 @@ class EngineInfo:
             source=str(source_raw) if source_raw is not None else None,
             build_hint=str(build_hint_raw) if build_hint_raw is not None else None,
         )
+
+
+@dataclass(slots=True)
+class SuiteCaseConfig:
+    name: str
+    scenario: str
+    baseline: str | None = None
+
+
+@dataclass(slots=True)
+class SuiteConfig:
+    name: str
+    engines: tuple[str, ...] = ("python",)
+    cases: tuple[SuiteCaseConfig, ...] = ()
+    target: str | None = None
+    rounds: int = 1
+    warmup_rounds: int = 0
+    rules: CompareRules = field(default_factory=CompareRules)
+
+
+@dataclass(slots=True)
+class SuiteCaseResult:
+    case: str
+    engine: str
+    passed: bool
+    rounds_total: int
+    rounds_measured: int
+    median_report: BenchmarkReport | None = None
+    compare: CompareResult | None = None
+    failures: list[str] = field(default_factory=list)
+    report_paths: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case": self.case,
+            "engine": self.engine,
+            "passed": self.passed,
+            "rounds_total": self.rounds_total,
+            "rounds_measured": self.rounds_measured,
+            "median_report": (
+                self.median_report.to_dict() if self.median_report is not None else None
+            ),
+            "compare": self.compare.to_dict() if self.compare is not None else None,
+            "failures": list(self.failures),
+            "report_paths": list(self.report_paths),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SuiteCaseResult:
+        passed = data["passed"]
+        if not isinstance(passed, bool):
+            raise ValueError(f"SuiteCaseResult.passed must be a bool, got {passed!r}")
+        median_raw = data.get("median_report")
+        compare_raw = data.get("compare")
+        compare_obj: CompareResult | None = None
+        if compare_raw is not None:
+            if not isinstance(compare_raw, dict):
+                raise ValueError("SuiteCaseResult.compare must be a dict or None")
+            cmp_passed = compare_raw["passed"]
+            if not isinstance(cmp_passed, bool):
+                raise ValueError("CompareResult.passed must be a bool")
+            compare_obj = CompareResult(
+                passed=cmp_passed,
+                failures=[str(item) for item in list(compare_raw.get("failures", []))],
+                deltas={str(k): float(v) for k, v in dict(compare_raw.get("deltas", {})).items()},
+            )
+        return cls(
+            case=str(data["case"]),
+            engine=str(data["engine"]),
+            passed=passed,
+            rounds_total=int(data["rounds_total"]),
+            rounds_measured=int(data["rounds_measured"]),
+            median_report=(
+                BenchmarkReport.from_dict(median_raw) if median_raw is not None else None
+            ),
+            compare=compare_obj,
+            failures=[str(item) for item in list(data.get("failures", []))],
+            report_paths=[str(item) for item in list(data.get("report_paths", []))],
+        )
+
+
+@dataclass(slots=True)
+class SuiteReport:
+    name: str
+    target_url: str
+    engines: list[str]
+    rounds: int
+    warmup_rounds: int
+    passed: bool
+    results: list[SuiteCaseResult] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "target_url": self.target_url,
+            "engines": list(self.engines),
+            "rounds": self.rounds,
+            "warmup_rounds": self.warmup_rounds,
+            "passed": self.passed,
+            "results": [item.to_dict() for item in self.results],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SuiteReport:
+        passed = data["passed"]
+        if not isinstance(passed, bool):
+            raise ValueError(f"SuiteReport.passed must be a bool, got {passed!r}")
+        engines_raw = data["engines"]
+        if not isinstance(engines_raw, list):
+            raise ValueError("SuiteReport.engines must be a list")
+        results_raw = data.get("results", [])
+        if not isinstance(results_raw, list):
+            raise ValueError("SuiteReport.results must be a list")
+        return cls(
+            name=str(data["name"]),
+            target_url=str(data["target_url"]),
+            engines=[str(item) for item in engines_raw],
+            rounds=int(data["rounds"]),
+            warmup_rounds=int(data["warmup_rounds"]),
+            passed=passed,
+            results=[SuiteCaseResult.from_dict(item) for item in results_raw],
+        )

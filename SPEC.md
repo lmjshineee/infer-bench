@@ -114,3 +114,34 @@ v2 新增 `EngineInfo`（位于 `src/infer_bench/schemas.py`）与锁定验收�
 
 ### 8.6 v3 锁定契约
 `src/infer_bench/schemas.py` 与 `tests/acceptance/test_v3_acceptance.py`。
+
+## 9. v4 路线：矩阵压测与 SLO 战报流水线（`infer-bench suite`）
+
+### 9.1 v4 目标
+提供产品级 `infer-bench suite` 子命令，通过单一 YAML 配置一键编排「多引擎 × 多场景 × 多轮中位数 + 可选基线 SLO 回归门禁」，自动产出机器可读的 `summary.json` 与人类可读的 `report.md` 战报。
+
+### 9.2 CLI 契约
+```text
+infer-bench suite --config <suite.yaml> --out-dir <dir> [--target <base_url>] [--api-key <key>]
+```
+
+退出码硬约定：
+- `0`：全部 `(case, engine)` 单元运行成功且全部 SLO 门禁通过。
+- `2`：至少一个单元运行失败（如引擎非 0 退出/畸形报告）或触发任意 SLO 回归失败（`summary.json` 与 `report.md` 仍须写出）。
+- `1`：参数错误、配置缺失/非法、缺少目标 URL（YAML 与 CLI 均未提供 `target`）、所选引擎不可用、基线文件缺失或非法、输出目录不可写（单行错误输出到 stderr，绝不输出 traceback）。
+
+### 9.3 `suite.yaml` 配置与路径契约
+- 允许字段：`name`（必填非空字符串）、`target`（可选非空字符串或 `null`）、`engines`（非空列表，每项属于 `python` / `rust` / `cpp`，保序去重或拒重复均可但须校验合法）、`rounds`（整数 `>= 1`，默认 `1`）、`warmup_rounds`（整数 `0 <= warmup_rounds < rounds`，默认 `0`）、`rules`（可选映射，覆盖 `CompareRules` 的非负阈值）、`cases`（非空列表，每项含必填 `name`、必填 `scenario`、可选 `baseline`，`case.name` 不可重复）。未知字段一律拒绝（`ValueError`）。
+- 相对路径：`case.scenario` 与 `case.baseline` 若为相对路径，须相对于 `suite.yaml` 所在目录解析。
+
+### 9.4 多轮中位数与门禁契约
+- 每个 `(case, engine)` 依次执行 `rounds` 轮真实引擎调用（原始报告写入 `<out_dir>/runs/<case>__<engine>__round_<n>.json`），丢弃前 `warmup_rounds` 轮，仅对剩余 `rounds - warmup_rounds` 轮计算字段级中位数 `median_report`：
+  - 若任一计入轮次缺失某项延迟统计（`None`），则该项中位数必须为 `None`（fail-closed）。
+  - 若任一计入轮次执行失败，记录脱敏错误（`api_key` 替换为 `***`）到该单元 `failures` 并继续执行其余单元，不中断整套 suite。
+- 门禁判定：
+  - 配置了 `case.baseline` 时，使用 `compare_reports(baseline, median_report, config.rules)`；
+  - 未配置 `case.baseline` 时，仍须校验 `median_report.error_rate <= config.rules.max_error_rate`（超限即失败）。
+- 产物要求：`out_dir/summary.json`（符合 `SuiteReport.to_dict()`）与 `out_dir/report.md`（包含套件名、状态 `PASS`/`FAIL`、各 `case × engine` 关键指标与失败原因）；`api_key` 严禁泄露到 stdout、stderr、`summary.json` 或 `report.md`。
+
+### 9.5 v4 锁定契约
+`src/infer_bench/schemas.py`（`SuiteCaseConfig` / `SuiteConfig` / `SuiteCaseResult` / `SuiteReport`）与 `tests/acceptance/test_v4_acceptance.py`。

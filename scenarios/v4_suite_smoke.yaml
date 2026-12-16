@@ -1,0 +1,15 @@
+name: v4-suite-smoke
+target: null
+engines:
+  - python
+rounds: 2
+warmup_rounds: 1
+rules:
+  max_ttft_p95_pct: 15.0
+  max_itl_p95_pct: 15.0
+  max_throughput_drop_pct: 10.0
+  max_error_rate: 0.01
+cases:
+  - name: smoke
+    scenario: smoke_mock.yaml
+    baseline: null

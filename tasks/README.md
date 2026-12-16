@@ -53,8 +53,8 @@
 
 ## v4 · 同模（DS 4.1）× 三 Harness 同题盲赛（`infer-bench suite`）
 
-| 选手 Harness | 分支名 | 任务单 | 状态 | 说明 |
-|---|---|---|---|---|
-| `pi` | `feat/v4-pi` | [V4-harness-showdown.md](V4-harness-showdown.md) | `running` | OpenCode DS 4.1，同题盲赛 |
-| Claude Code | `feat/v4-claude` | [V4-harness-showdown.md](V4-harness-showdown.md) | `running` | OpenCode DS 4.1，同题盲赛 |
-| Codex CLI | `feat/v4-codex` | [V4-harness-showdown.md](V4-harness-showdown.md) | `running` | OpenCode DS 4.1，同题盲赛 |
+| 选手 Harness | 分支名 | 耗时 | 核心代码 | 新增单测 | 综合评分 | 裁定 |
+|---|---|---:|---:|---:|---:|---|
+| Codex CLI | `feat/v4-codex` | ~14.0 min | 665 行 | 52 条（250 全绿） | **9.5（冠军）** | `done`（已 `--no-ff` 合入 `main`） |
+| Claude Code | `feat/v4-claude` | ~9.0 min | 551 行 | 51 条（249 全绿） | 9.2 | 未合入（已清理） |
+| `pi` | `feat/v4-pi` | ~6.5 min | 521 行 | 17 条（215 全绿） | 9.0 | 未合入（已清理） |

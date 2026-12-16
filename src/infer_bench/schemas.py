@@ -413,3 +413,125 @@ class SweepReport:
             peak_safe_tok_s=float(data["peak_safe_tok_s"]),
             steps=[SweepStepResult.from_dict(item) for item in steps_raw],
         )
+
+
+@dataclass(slots=True)
+class DatasetSample:
+    sample_id: str
+    prompt: str
+    system_prompt: str | None = None
+    source_format: str = "openai"
+    char_len: int = 0
+    bucket: str = "short"
+    prefix_group: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DatasetSample:
+        sys_raw = data.get("system_prompt")
+        prefix_raw = data.get("prefix_group")
+        prompt = str(data["prompt"])
+        return cls(
+            sample_id=str(data["sample_id"]),
+            prompt=prompt,
+            system_prompt=None if sys_raw is None else str(sys_raw),
+            source_format=str(data.get("source_format", "openai")),
+            char_len=int(data.get("char_len", len(prompt))),
+            bucket=str(data.get("bucket", "short")),
+            prefix_group=None if prefix_raw is None else str(prefix_raw),
+        )
+
+
+@dataclass(slots=True)
+class DatasetSummary:
+    total_lines: int
+    valid_samples: int
+    skipped_lines: int
+    bucket_counts: dict[str, int]
+    mean_prompt_chars: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_lines": self.total_lines,
+            "valid_samples": self.valid_samples,
+            "skipped_lines": self.skipped_lines,
+            "bucket_counts": dict(self.bucket_counts),
+            "mean_prompt_chars": self.mean_prompt_chars,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DatasetSummary:
+        counts_raw = data.get("bucket_counts", {})
+        if not isinstance(counts_raw, dict):
+            raise ValueError("DatasetSummary.bucket_counts must be a mapping")
+        return cls(
+            total_lines=int(data["total_lines"]),
+            valid_samples=int(data["valid_samples"]),
+            skipped_lines=int(data["skipped_lines"]),
+            bucket_counts={str(k): int(v) for k, v in counts_raw.items()},
+            mean_prompt_chars=float(data["mean_prompt_chars"]),
+        )
+
+
+@dataclass(slots=True)
+class ReasoningSplit:
+    reasoning_text: str
+    content_text: str
+    reasoning_chunks: int
+    content_chunks: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ReasoningSplit:
+        return cls(
+            reasoning_text=str(data.get("reasoning_text", "")),
+            content_text=str(data.get("content_text", "")),
+            reasoning_chunks=int(data.get("reasoning_chunks", 0)),
+            content_chunks=int(data.get("content_chunks", 0)),
+        )
+
+
+@dataclass(slots=True)
+class CiGateSummary:
+    kind: str
+    title: str
+    passed: bool
+    total_checks: int
+    failed_checks: int
+    failures: list[str] = field(default_factory=list)
+    junit_xml_path: str | None = None
+    markdown_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "title": self.title,
+            "passed": self.passed,
+            "total_checks": self.total_checks,
+            "failed_checks": self.failed_checks,
+            "failures": list(self.failures),
+            "junit_xml_path": self.junit_xml_path,
+            "markdown_path": self.markdown_path,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CiGateSummary:
+        passed = data["passed"]
+        if not isinstance(passed, bool):
+            raise ValueError(f"CiGateSummary.passed must be a bool, got {passed!r}")
+        junit_raw = data.get("junit_xml_path")
+        md_raw = data.get("markdown_path")
+        return cls(
+            kind=str(data["kind"]),
+            title=str(data["title"]),
+            passed=passed,
+            total_checks=int(data["total_checks"]),
+            failed_checks=int(data["failed_checks"]),
+            failures=[str(item) for item in list(data.get("failures", []))],
+            junit_xml_path=None if junit_raw is None else str(junit_raw),
+            markdown_path=None if md_raw is None else str(md_raw),
+        )

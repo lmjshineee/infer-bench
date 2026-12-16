@@ -174,3 +174,41 @@ infer-bench sweep --scenario <path.yaml> --target <base_url> --concurrencies <c1
 
 ### 10.4 v5 锁定契约
 `src/infer_bench/schemas.py`（`SweepSloRules` / `SweepStepResult` / `SweepReport`）与 `tests/acceptance/test_v5_acceptance.py`。
+
+## 11. v6 路线：三线特长分工并行（可视化战报 × 真实负载集 × CI 门禁与红队）
+
+### 11.1 v6 目标与分工原则
+不再同题盲赛，按各 Agent 实测特长拆分为 3 条完全互不重叠的独立交付线并行开发，全部完成后由架构师统一总装进入 `cli.py`：
+- **V6A（`pi`）· 离线可视化战报**：`src/infer_bench/dashboard.py`
+- **V6B（Claude Code）· 真实负载数据集与思维链解析**：`src/infer_bench/dataset.py`
+- **V6C（Codex CLI）· CI 质量门禁导出与全链路红队**：`src/infer_bench/ci_gate.py`、`scripts/v6_e2e_redteam.py`
+
+### 11.2 V6A 离线 HTML/SVG 战报契约（`dashboard.py`）
+- `detect_report_kind(payload)` 自动识别 `run`（`BenchmarkReport`）、`suite`（`SuiteReport`）与 `sweep`（`SweepReport`）三种 JSON 结构，无法识别抛出 `ValueError`。
+- `load_report_artifact(path)` 读取并反序列化为对应强类型 Report 对象。
+- `render_dashboard_html(report, *, title=None, api_key=None)` 产出单文件离线 HTML5 文档：
+  - **严禁外部网络依赖**：不得出现任何外链 `<script src="http...">`、`<link href="http...">` 或 `@import url(http...)`。
+  - **内联 SVG 图表**：`sweep` 含并发阶梯折线图与安全拐点展示；`suite` 含多引擎对比柱状图与矩阵表；`run` 含分位数延迟分布图与指标卡。
+  - **严格 XSS 转义与密钥脱敏**：全部外部文本（场景名、目标 URL、标题、失败原因、错误键）必须 HTML 转义，传入 `api_key` 时全文替换为 `***`。
+- `write_dashboard_html(input_path, out_path, *, title=None, api_key=None)` 加载、渲染并写出 UTF-8 文件。
+
+### 11.3 V6B 真实数据集与思维链拆分契约（`dataset.py`）
+- `classify_length_bucket(char_len, *, short_max=256, medium_max=1024)`：校验 `char_len >= 0` 与 `0 < short_max < medium_max`，按 `<= short_max` → `"short"`、`<= medium_max` → `"medium"`、其余 `"long"` 分类。
+- `load_jsonl_dataset(path, *, short_max=256, medium_max=1024, skip_invalid=False)`：
+  - 同时兼容 **OpenAI Chat JSONL**（`messages`，支持纯文本与多模态文本块拼接）、**ShareGPT JSONL**（`conversations` 含 `system`/`human`/`user`）与 **纯 prompt JSONL**（`prompt`）。
+  - 忽略空行；畸形 JSON 或缺失非空用户提示词时，默认抛出含行号的 `ValueError`，`skip_invalid=True` 时记入 `skipped_lines`；若最终有效样本数为 0，必须 fail-closed 抛出 `ValueError`。
+  - 返回 `(list[DatasetSample], DatasetSummary)`。
+- `sample_dataset(samples, *, count, seed=42, bucket=None, shared_prefix_ratio=0.0, shared_prefix="")`：
+  - 使用局部 `random.Random(seed)` 实现完全可复现采样（禁止污染全局随机状态）；校验 `count >= 1`、`0.0 <= shared_prefix_ratio <= 1.0` 及桶过滤后样本非空。
+  - 当 `count > len(pool)` 时确定性循环/有放回补齐；按 `shared_prefix_ratio` 注入 `shared_prefix` 并标记 `prefix_group`（`"shared"` / `"unique"`），且绝不原地修改输入样本对象。
+- `extract_reasoning_split(chunks)`：解析 OpenAI 兼容 SSE chunk 字典序列，将 `delta.reasoning_content`（或兜底 `delta.reasoning`）与 `delta.content` 分别拼接并计数，返回 `ReasoningSplit`，对空 `choices` / `None` / 仅 `usage` 的尾块安全容错。
+
+### 11.4 V6C CI 门禁与端到端红队契约（`ci_gate.py` + `scripts/v6_e2e_redteam.py`）
+- `evaluate_ci_gate(payload, *, api_key=None)` 自动识别 `compare`、`suite`、`sweep` 三类 JSON 产物，产出脱敏后的 `CiGateSummary`（非合法结构抛出 `ValueError`）。
+- `render_junit_xml(summary, payload, *, api_key=None)` 产出可被 `xml.etree.ElementTree.fromstring` 严格解析的 JUnit XML（含 `<testsuite>`、逐项 `<testcase>` 及失败项 `<failure>`），自动剔除非法 XML 1.0 控制字符并脱敏 `api_key`。
+- `render_github_summary(summary, payload, *, api_key=None)` 产出 GitHub Actions Step Summary / PR 评论 Markdown，表格单元转义且脱敏 `api_key`。
+- `export_ci_gate(input_path, *, junit_out=None, markdown_out=None, api_key=None)` 写出指定产物并返回填充路径的 `CiGateSummary`。
+- `scripts/v6_e2e_redteam.py [--json-out <path>]`：覆盖 4 项确定性对抗审计（`secret_leak_audit`、`malicious_config_rejection`、`sweep_stop_and_no_safe_contract`、`ci_gate_roundtrip_audit`），退出码 `0` 全过、`2` 存在违背、`1` 运行错误，`--json-out` 输出 `{"passed": bool, "checks": [...]}`。
+
+### 11.5 v6 锁定契约
+`src/infer_bench/schemas.py`（`DatasetSample` / `DatasetSummary` / `ReasoningSplit` / `CiGateSummary`）与 `tests/acceptance/test_v6_acceptance.py`。

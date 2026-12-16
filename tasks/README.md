@@ -61,8 +61,8 @@
 
 ## v5 · `v4.1-flash-fast` × 三 Harness 同题盲赛（`infer-bench sweep`）
 
-| 选手 Harness | 分支名 | 任务单 | 模型 | 状态 |
-|---|---|---|---|---|
-| `pi` | `feat/v5-pi` | [V5-sweep-showdown.md](V5-sweep-showdown.md) | `opencode-go/deepseek-v4.1-flash-fast` | `running` |
-| Claude Code | `feat/v5-claude` | [V5-sweep-showdown.md](V5-sweep-showdown.md) | `opencode-go/deepseek-v4.1-flash-fast[1m]` | `running` |
-| Codex CLI | `feat/v5-codex` | [V5-sweep-showdown.md](V5-sweep-showdown.md) | `opencode-go/deepseek-v4.1-flash-fast` | `running` |
+| 选手 Harness | 分支名 | 耗时（vs V4） | 核心代码 | 新增单测 | 综合评分 | 裁定 |
+|---|---|---:|---:|---:|---:|---|
+| Codex CLI | `feat/v5-codex` | ~7.8 min（1.8×） | 512 行 | 61 条（316 全绿） | **9.7（二连冠）** | `done`（已 `--no-ff` 合入 `main`） |
+| `pi` | `feat/v5-pi` | ~2.9 min（2.2×） | 468 行 | 24 条（279 全绿） | 9.1 | 未合入 |
+| Claude Code | `feat/v5-claude` | ~6.3 min（1.4×） | 485 行 | 35 条（290 全绿） | 8.9 | 未合入 |

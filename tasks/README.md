@@ -67,10 +67,10 @@
 | `pi` | `feat/v5-pi` | ~2.9 min（2.2×） | 468 行 | 24 条（279 全绿） | 9.1 | 未合入（已清理） |
 | Claude Code | `feat/v5-claude` | ~6.3 min（1.4×） | 485 行 | 35 条（290 全绿） | 8.9 | 未合入（已清理） |
 
-## v6 · 按特长三线并行分工（零文件冲突）
+## v6 · 按特长三线并行分工（零文件冲突，已三合一总装上 `main`）
 
-| 任务单 | 负责 Agent | 分支名 | 专属交付 | 状态 |
-|---|---|---|---|---|
-| [V6A-pi-dashboard.md](V6A-pi-dashboard.md) | `pi`（`v4.1-flash-fast`） | `feat/v6a-pi-dashboard` | `dashboard.py` 离线单文件 HTML/SVG 交互式战报 | `running` |
-| [V6B-claude-dataset.md](V6B-claude-dataset.md) | Claude Code（`v4.1-flash-fast[1m]`） | `feat/v6b-claude-dataset` | `dataset.py` 真实 JSONL 负载集采样与思维链拆分 | `running` |
-| [V6C-codex-ci-redteam.md](V6C-codex-ci-redteam.md) | Codex CLI（`v4.1-flash-fast`） | `feat/v6c-codex-ci-redteam` | `ci_gate.py` JUnit/GitHub 门禁与 `v6_e2e_redteam.py` | `running` |
+| 任务单 | 负责 Agent | 分支名 | 专属交付 | 评分 | 状态 |
+|---|---|---|---|---:|---|
+| [V6A-pi-dashboard.md](V6A-pi-dashboard.md) | `pi`（`v4.1-flash-fast`） | `feat/v6a-pi-dashboard` | `dashboard.py` 离线单文件 HTML/SVG 交互式战报 | 9.6 | `done`（已合入 + 挂接 `infer-bench report`） |
+| [V6B-claude-dataset.md](V6B-claude-dataset.md) | Claude Code（`v4.1-flash-fast[1m]`） | `feat/v6b-claude-dataset` | `dataset.py` 真实 JSONL 负载集采样与思维链拆分 | 9.4 | `done`（已合入 `main`） |
+| [V6C-codex-ci-redteam.md](V6C-codex-ci-redteam.md) | Codex CLI（`v4.1-flash-fast`） | `feat/v6c-codex-ci-redteam` | `ci_gate.py` JUnit/GitHub 门禁与 `v6_e2e_redteam.py` | 9.8 | `done`（已合入 + 挂接 `infer-bench ci-gate`） |

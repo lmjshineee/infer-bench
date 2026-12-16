@@ -1,7 +1,7 @@
-"""CLI entrypoint for infer-bench (T03 + V2B + V4 + V5).
+"""CLI entrypoint for infer-bench (T03 + V2B + V4 + V5 + V6).
 
-Implements the subcommands from SPEC §4, §7, §9 & §10
-(``engines`` / ``mock`` / ``run`` / ``compare`` / ``suite`` / ``sweep``).
+Implements the subcommands from SPEC §4, §7, §9, §10 & §11
+(``engines`` / ``mock`` / ``run`` / ``compare`` / ``suite`` / ``sweep`` / ``report`` / ``ci-gate``).
 
 Exit-code contract:
 
@@ -25,6 +25,7 @@ from typing import NoReturn
 
 import yaml
 
+from infer_bench.ci_gate import export_ci_gate, render_github_summary
 from infer_bench.compare import (
     ERROR_RATE_KEY,
     ITL_P95_KEY,
@@ -32,6 +33,7 @@ from infer_bench.compare import (
     TTFT_P95_KEY,
     compare_reports,
 )
+from infer_bench.dashboard import write_dashboard_html
 from infer_bench.engines import (
     MOCK_ENGINE_CHOICES,
     RUN_ENGINE_CHOICES,
@@ -88,7 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Load-test an OpenAI-compatible streaming endpoint and gate SLO regressions.",
     )
     subparsers = parser.add_subparsers(
-        dest="command", required=True, metavar="{engines,mock,run,compare,suite,sweep}"
+        dest="command",
+        required=True,
+        metavar="{engines,mock,run,compare,suite,sweep,report,ci-gate}",
     )
 
     engines = subparsers.add_parser(
@@ -254,6 +258,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="stop after the first failing step when higher steps remain",
     )
+
+    report = subparsers.add_parser(
+        "report",
+        help="render an offline HTML/SVG dashboard from a run, suite, or sweep JSON report",
+        description="Generate a zero-dependency standalone HTML5 + inline SVG report.",
+    )
+    report.add_argument("--input", required=True, help="path to run/suite/sweep JSON report")
+    report.add_argument("--out", required=True, help="output path for standalone HTML report")
+    report.add_argument("--title", default=None, help="optional custom page title")
+    report.add_argument(
+        "--api-key",
+        default=None,
+        help="optional secret value to redact from rendered HTML",
+    )
+
+    ci_gate = subparsers.add_parser(
+        "ci-gate",
+        help="export JUnit XML and GitHub Actions summary from compare, suite, or sweep JSON",
+        description="Evaluate a report JSON artifact and export CI gate outputs.",
+    )
+    ci_gate.add_argument("--input", required=True, help="path to compare/suite/sweep JSON report")
+    ci_gate.add_argument("--junit-out", default=None, help="optional output path for JUnit XML")
+    ci_gate.add_argument(
+        "--markdown-out",
+        default=None,
+        help="optional output path for GitHub Actions Markdown summary",
+    )
+    ci_gate.add_argument(
+        "--api-key",
+        default=None,
+        help="optional secret value to redact from all CI gate outputs",
+    )
+    ci_gate.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print CiGateSummary as JSON to stdout instead of Markdown",
+    )
     return parser
 
 
@@ -270,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         secret = _extract_api_key(effective_argv)
         if effective_argv and effective_argv[0] == "suite":
             return _fail(_redact_api_key(str(exc), secret))
-        if effective_argv and effective_argv[0] == "sweep":
+        if effective_argv and effective_argv[0] in ("sweep", "report", "ci-gate"):
             return _fail(_redact_api_key(_single_line(str(exc)), secret))
         parser.print_usage(sys.stderr)
         return _fail(_redact_api_key(str(exc), secret))
@@ -285,6 +327,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_suite(args)
     if args.command == "sweep":
         return _cmd_sweep(args)
+    if args.command == "report":
+        return _cmd_report(args)
+    if args.command == "ci-gate":
+        return _cmd_ci_gate(args)
     return _cmd_compare(args)
 
 
@@ -708,6 +754,43 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     )
     sys.stdout.write(_redact_api_key(output, args.api_key))
     return EXIT_OK if report.max_safe_concurrency is not None else EXIT_SLO_REGRESSION
+
+
+# --------------------------------------------------------------------------- report / ci-gate
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    try:
+        written = write_dashboard_html(
+            args.input,
+            args.out,
+            title=args.title,
+            api_key=args.api_key,
+        )
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+    sys.stdout.write(_redact_api_key(f"dashboard written to: {written}\n", args.api_key))
+    return EXIT_OK
+
+
+def _cmd_ci_gate(args: argparse.Namespace) -> int:
+    try:
+        summary = export_ci_gate(
+            args.input,
+            junit_out=args.junit_out,
+            markdown_out=args.markdown_out,
+            api_key=args.api_key,
+        )
+        payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    if args.as_json:
+        output = json.dumps(summary.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    else:
+        output = render_github_summary(summary, payload, api_key=args.api_key)
+    sys.stdout.write(_redact_api_key(output, args.api_key))
+    return EXIT_OK if summary.passed else EXIT_SLO_REGRESSION
 
 
 if __name__ == "__main__":

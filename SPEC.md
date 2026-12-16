@@ -212,3 +212,57 @@ infer-bench sweep --scenario <path.yaml> --target <base_url> --concurrencies <c1
 
 ### 11.5 v6 锁定契约
 `src/infer_bench/schemas.py`（`DatasetSample` / `DatasetSummary` / `ReasoningSplit` / `CiGateSummary`）与 `tests/acceptance/test_v6_acceptance.py`。
+
+## 12. v7 路线：真实模型接入与 `llm_server` 联动对账
+
+### 12.1 v7 目标与分工原则
+打通「真实推理服务压测（本机 `llama-server` + 任意 OpenAI-compatible 云端 API）→ 逐请求 Trace → `llm_server` 无头调度模拟器回放 → Real vs Sim 对账与离线可视化」全链路，延续按特长三线零冲突并行交付（全部采用标准非 `fast` 模型）：
+- **V7A（Claude Code）· 真实模型接入与 Trace 引擎**：`src/infer_bench/real_target.py`
+- **V7B（Codex CLI）· `llm_server` 回放桥与对账审计**：`src/infer_bench/sim_bridge.py`、`scripts/v7_sim_parity_audit.py`
+- **V7C（`pi`）· Real vs Sim 离线可视化战报**：`src/infer_bench/parity_dashboard.py`
+
+### 12.2 v7 明确 Non-goals 与兼容红线
+- **严禁破坏既有契约**：不得修改 `BenchmarkReport`（13 字段）、`ScenarioConfig`（13 字段）及 v0–v6 既有测试与 Rust/C++ 引擎行为。
+- **诚实标签铁律**：实测数据必须标注 `source="measured"`，模拟回放数据必须校验并保留 `simulated=True` 与 `cost_model_version`，严禁混淆真实测量与解析模拟数值。
+- **离线可测**：所有单元与验收测试必须在无 GPU、无外网环境下 100% 确定性通过。
+
+### 12.3 V7A 真实模型接入与 Trace 契约（`real_target.py`）
+- `resolve_openai_endpoint(target_url, suffix)`：规范化 OpenAI 兼容基址——当 `target_url` 去除末尾 `/` 后已以 `/v1` 结尾（如 `https://opencode.ai/zen/go/v1`、`https://api.openai.com/v1`）时直接拼 `/{suffix}`，否则拼 `/v1/{suffix}`（杜绝 `/v1/v1/...`）；探活 `/health`、`/slots` 时若末尾为 `/v1` 则回退至根基址。
+- `probe_target(target_url, *, api_key=None, extra_headers=None, timeout_s=5.0) -> TargetInfo`：
+  - 请求 `/models`（必需，非 2xx 或非法 JSON 抛 `RuntimeError`/`ValueError` 并脱敏 `api_key`），提取模型 ID 列表；
+  - 尽力探测 `/health` 与 `llama-server` `/slots`（404/不可达时优雅降级，不阻断标准云端 OpenAI API），若 `/slots` 返回列表则识别 `runtime="llama-server"` 并填充 `slots_total` / `slots_idle`。
+- `compute_file_sha256(path) -> str` 与 `LlamaServerConfig` / `LlamaServerProcess`：
+  - 构建 `llama-server` 启动命令（`-m`、`--host`、`--port`、`-np`、`-c`、`-ngl`、`--cache-prompt`/`--no-cache-prompt`、`--slots`、可选 `--alias` / `--api-key`）；
+  - 异步上下文管理器启动子进程、轮询 `/health` 至就绪（超时或异常退出 fail-closed 报错并回收进程），产出含模型 SHA-256 与服务参数的 `TraceProvenance`。
+- `run_real_benchmark(...) -> BenchmarkTrace`：
+  - 支持两种负载来源：直接传入 `ScenarioConfig`，或传入由 `dataset.py` 采样得到的 `Sequence[DatasetSample]`（透传 `system_prompt`、`prompt`、`prefix_group`）；
+  - 默认 `include_usage=True`，支持可选 `temperature`（如 `0.0`）与 `cache_prompt`（`bool | None`，显式传递至请求体供 `llama-server` 控制前缀缓存对照）；
+  - **TTFT 与思维链口径**：默认 `ttft_mode="first_non_empty"`——首个非空输出块（含 `delta.reasoning_content`、兜底 `delta.reasoning` 或 `delta.content`）立即记为 `ttft_ms`，同时单独记录首个非空 `delta.content` 的 `first_content_ms` 以及 `reasoning_chunks` / `content_chunks`；当显式设置 `ttft_mode="content_only"` 时仅由 `delta.content` 触发 `ttft_ms`。
+  - **usage 与逐请求 Trace**：解析 `usage.prompt_tokens`、`usage.completion_tokens` 与 `usage.prompt_tokens_details.cached_tokens`（或 `timings.cache_n` 兜底）；记录精确 `arrival_offset_ms`、`tpot_ms = (last_token - first_token) / (output_tokens - 1)`（`output_tokens > 1` 时，与 `llm_server` 口径对齐）、`itl_ms`、`e2e_ms`；严格执行错误隔离硬规则并同时生成完全合规的 13 字段 `BenchmarkReport` 与 `BenchmarkTrace`（含 `write_trace` / `load_trace` JSON 读写，全量脱敏 `api_key`）。
+
+### 12.4 V7B `llm_server` 联动桥与对账审计契约（`sim_bridge.py` + `scripts/v7_sim_parity_audit.py`）
+- `trace_to_sim_requests(trace, *, default_prefix_tokens=None) -> list[dict[str, Any]]`：
+  - 将 `BenchmarkTrace` 中 `ok=True` 的请求映射为 `llm_server` `RequestSpec`（`id`、`arrivalTime`、`promptTokens`、`maxNewTokens` 及可选 `prefix`）；
+  - **Fail-closed 校验**：若无成功请求，或任意成功请求缺失合法正整数 `prompt_tokens` / `output_tokens`，必须抛出 `ValueError`（绝不猜测 token 数）；若 `prefix_tokens` 大于 `prompt_tokens` 须钳制或拒绝并保持满足 `1 <= tokens <= promptTokens`。
+- `run_llm_server_replay(requests, *, llm_server_dir, profile="measured-m5-q4-0.5b", max_batch_size=8, prefill_chunk_size=512, max_num_batched_tokens=4096, kv_blocks=2048, block_size=16, schedulers=("continuous-batching", "fcfs"), replay_cmd=None, timeout_s=60.0) -> dict[str, SimSummarySnapshot]`：
+  - 调用 `llm_server` 无状态回放 CLI（默认 `node --import tsx <llm_server_dir>/src/cli/replay.ts --input -`，支持 `replay_cmd` 注入便于离线单测），校验返回 JSON 必须含 `simulated === true` 与有效 `costModelVersion` 及策略摘要，转换为强类型 `SimSummarySnapshot` 映射。
+- `build_single_parity_report(trace, sim_runs, *, title=None, rules=None) -> ParityReport`：
+  - 对齐单次实测 `BenchmarkTrace` 与模拟结果（以 `continuous-batching` 为主对账对象，保留 `fcfs` 对照），计算 `makespan_ms`、`ttft_p50_ms`、`ttft_p95_ms`、`tpot_p50_ms`（使用逐请求 `tpot_ms` 分位数与 `llm_server` 同口径对齐）、`e2e_p95_ms`、`output_tokens_per_sec` 的 `ParityMetricDelta`（`rel_error_pct = (simulated - measured) / measured * 100.0`）；
+  - 按 `ParityRules` 判定 `abs(rel_error_pct) <= limit`（当启用某项门禁但实测或模拟值为 `None` 或分母 `<= 0` 时 fail-closed 判失败）。
+- `build_ladder_parity_report(step_traces, step_sim_runs, *, title=None, rules=None) -> ParityReport`：
+  - 汇总多并发阶梯（升序）Real vs Sim 对比，定位 `measured_peak_concurrency` 与 `simulated_peak_concurrency`，量化真实饱和拐点相对模拟天花板的偏移。
+- `render_parity_markdown(report, *, api_key=None) -> str` 与 `write_parity_artifacts(report, out_dir, *, api_key=None)`：写出 `parity.json` 与 `parity.md`，显式标明 `MEASURED` vs `SIMULATED` 与口径说明，全量脱敏 `api_key`。
+- `scripts/v7_sim_parity_audit.py [--json-out <path>]`：4 项离线确定性对抗审计（`missing_token_counts_fail_closed`、`simulated_label_enforcement`、`parity_math_and_gate_invariants`、`secret_redaction_audit`），退出码 `0`/`2`/`1`。
+
+### 12.5 V7C Real vs Sim 离线可视化契约（`parity_dashboard.py`）
+- `detect_parity_report(payload) -> bool` 与 `load_parity_report(path) -> ParityReport`。
+- `render_parity_html(report, *, trace=None, title=None, api_key=None) -> str` 与 `write_parity_html(input_path, out_path, *, trace_path=None, title=None, api_key=None) -> Path`：
+  - 单文件离线 HTML5 + 内联 `<style>` + 内联 `<svg>`，**严禁任何外链 `http(s)://` 脚本、样式或字体**；
+  - 明确区分展示 `MEASURED`（真实实测）与 `SIMULATED`（`llm_server` 模拟）徽章、模型/SHA-256/cost profile 溯源卡片、门禁状态（`PASS`/`FAIL`）与失败原因；
+  - `kind == "single"`：包含 Real vs Sim(CB) vs Sim(FCFS) 分组对比 SVG 柱状图与带符号相对误差表；
+  - `kind == "ladder"`：包含并发阶梯 Real vs Sim 双曲线 SVG（吞吐 tok/s 与 TTFT P95 ms），高亮标出 `measured_peak_concurrency` 与 `simulated_peak_concurrency`；
+  - 若提供 `trace`：额外渲染思维链 (`reasoning_chunks`) vs 正文 (`content_chunks`) 与前缀缓存命中统计卡片；
+  - 全部外部文本必须 `html.escape(..., quote=True)` 防 XSS，非空 `api_key` 全文替换为 `***`。
+
+### 12.6 v7 锁定契约
+`src/infer_bench/schemas.py`（`TargetInfo` / `TraceProvenance` / `RequestTraceRecord` / `BenchmarkTrace` / `ParityMetricDelta` / `SimSummarySnapshot` / `ParityRules` / `ParityStepComparison` / `ParityReport`）与 `tests/acceptance/test_v7_acceptance.py`。

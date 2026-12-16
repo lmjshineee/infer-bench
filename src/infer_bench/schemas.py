@@ -535,3 +535,474 @@ class CiGateSummary:
             junit_xml_path=None if junit_raw is None else str(junit_raw),
             markdown_path=None if md_raw is None else str(md_raw),
         )
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a bool, got {value!r}")
+    return value
+
+
+def _opt_int(data: dict[str, Any], key: str) -> int | None:
+    raw = data.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{key} must be an int or None, got {raw!r}")
+    return raw
+
+
+def _opt_float(data: dict[str, Any], key: str) -> float | None:
+    raw = data.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        raise ValueError(f"{key} must be a float or None, got {raw!r}")
+    return float(raw)
+
+
+def _opt_str(data: dict[str, Any], key: str) -> str | None:
+    raw = data.get(key)
+    return None if raw is None else str(raw)
+
+
+def _opt_bool(data: dict[str, Any], key: str) -> bool | None:
+    raw = data.get(key)
+    if raw is None:
+        return None
+    return _require_bool(raw, key)
+
+
+@dataclass(slots=True)
+class TargetInfo:
+    target_url: str
+    models: list[str] = field(default_factory=list)
+    healthy: bool = True
+    runtime: str = "openai-compatible"
+    slots_total: int | None = None
+    slots_idle: int | None = None
+    raw_health: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_url": self.target_url,
+            "models": list(self.models),
+            "healthy": self.healthy,
+            "runtime": self.runtime,
+            "slots_total": self.slots_total,
+            "slots_idle": self.slots_idle,
+            "raw_health": dict(self.raw_health) if self.raw_health is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TargetInfo:
+        healthy = _require_bool(data.get("healthy", True), "TargetInfo.healthy")
+        models_raw = data.get("models", [])
+        if not isinstance(models_raw, list):
+            raise ValueError("TargetInfo.models must be a list")
+        raw_health = data.get("raw_health")
+        if raw_health is not None and not isinstance(raw_health, dict):
+            raise ValueError("TargetInfo.raw_health must be a dict or None")
+        return cls(
+            target_url=str(data["target_url"]),
+            models=[str(item) for item in models_raw],
+            healthy=healthy,
+            runtime=str(data.get("runtime", "openai-compatible")),
+            slots_total=_opt_int(data, "slots_total"),
+            slots_idle=_opt_int(data, "slots_idle"),
+            raw_health=dict(raw_health) if raw_health is not None else None,
+        )
+
+
+@dataclass(slots=True)
+class TraceProvenance:
+    source: str = "measured"
+    runtime: str = "openai-compatible"
+    runtime_version: str | None = None
+    model: str = ""
+    model_path: str | None = None
+    model_sha256: str | None = None
+    server_args: dict[str, Any] = field(default_factory=dict)
+    dataset_path: str | None = None
+    temperature: float | None = None
+    cache_prompt: bool | None = None
+    ttft_mode: str = "first_non_empty"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "runtime": self.runtime,
+            "runtime_version": self.runtime_version,
+            "model": self.model,
+            "model_path": self.model_path,
+            "model_sha256": self.model_sha256,
+            "server_args": dict(self.server_args),
+            "dataset_path": self.dataset_path,
+            "temperature": self.temperature,
+            "cache_prompt": self.cache_prompt,
+            "ttft_mode": self.ttft_mode,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TraceProvenance:
+        server_args_raw = data.get("server_args", {})
+        if not isinstance(server_args_raw, dict):
+            raise ValueError("TraceProvenance.server_args must be a mapping")
+        return cls(
+            source=str(data.get("source", "measured")),
+            runtime=str(data.get("runtime", "openai-compatible")),
+            runtime_version=_opt_str(data, "runtime_version"),
+            model=str(data.get("model", "")),
+            model_path=_opt_str(data, "model_path"),
+            model_sha256=_opt_str(data, "model_sha256"),
+            server_args=dict(server_args_raw),
+            dataset_path=_opt_str(data, "dataset_path"),
+            temperature=_opt_float(data, "temperature"),
+            cache_prompt=_opt_bool(data, "cache_prompt"),
+            ttft_mode=str(data.get("ttft_mode", "first_non_empty")),
+        )
+
+
+@dataclass(slots=True)
+class RequestTraceRecord:
+    request_id: str
+    arrival_offset_ms: float
+    ok: bool
+    prompt_tokens: int | None = None
+    output_tokens: int = 0
+    cached_tokens: int | None = None
+    ttft_ms: float | None = None
+    first_content_ms: float | None = None
+    tpot_ms: float | None = None
+    itl_ms: list[float] = field(default_factory=list)
+    e2e_ms: float | None = None
+    reasoning_chunks: int = 0
+    content_chunks: int = 0
+    prefix_group: str | None = None
+    prefix_tokens: int | None = None
+    error_type: str | None = None
+    status_code: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "arrival_offset_ms": self.arrival_offset_ms,
+            "ok": self.ok,
+            "prompt_tokens": self.prompt_tokens,
+            "output_tokens": self.output_tokens,
+            "cached_tokens": self.cached_tokens,
+            "ttft_ms": self.ttft_ms,
+            "first_content_ms": self.first_content_ms,
+            "tpot_ms": self.tpot_ms,
+            "itl_ms": list(self.itl_ms),
+            "e2e_ms": self.e2e_ms,
+            "reasoning_chunks": self.reasoning_chunks,
+            "content_chunks": self.content_chunks,
+            "prefix_group": self.prefix_group,
+            "prefix_tokens": self.prefix_tokens,
+            "error_type": self.error_type,
+            "status_code": self.status_code,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RequestTraceRecord:
+        ok = _require_bool(data["ok"], "RequestTraceRecord.ok")
+        itl_raw = data.get("itl_ms", [])
+        if not isinstance(itl_raw, list):
+            raise ValueError("RequestTraceRecord.itl_ms must be a list")
+        return cls(
+            request_id=str(data["request_id"]),
+            arrival_offset_ms=float(data["arrival_offset_ms"]),
+            ok=ok,
+            prompt_tokens=_opt_int(data, "prompt_tokens"),
+            output_tokens=int(data.get("output_tokens", 0)),
+            cached_tokens=_opt_int(data, "cached_tokens"),
+            ttft_ms=_opt_float(data, "ttft_ms"),
+            first_content_ms=_opt_float(data, "first_content_ms"),
+            tpot_ms=_opt_float(data, "tpot_ms"),
+            itl_ms=[float(item) for item in itl_raw],
+            e2e_ms=_opt_float(data, "e2e_ms"),
+            reasoning_chunks=int(data.get("reasoning_chunks", 0)),
+            content_chunks=int(data.get("content_chunks", 0)),
+            prefix_group=_opt_str(data, "prefix_group"),
+            prefix_tokens=_opt_int(data, "prefix_tokens"),
+            error_type=_opt_str(data, "error_type"),
+            status_code=_opt_int(data, "status_code"),
+        )
+
+
+@dataclass(slots=True)
+class BenchmarkTrace:
+    schema_version: str
+    scenario: str
+    target_url: str
+    provenance: TraceProvenance
+    report: BenchmarkReport
+    requests: list[RequestTraceRecord] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "scenario": self.scenario,
+            "target_url": self.target_url,
+            "provenance": self.provenance.to_dict(),
+            "report": self.report.to_dict(),
+            "requests": [item.to_dict() for item in self.requests],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BenchmarkTrace:
+        prov_raw = data["provenance"]
+        if not isinstance(prov_raw, dict):
+            raise ValueError("BenchmarkTrace.provenance must be a mapping")
+        report_raw = data["report"]
+        if not isinstance(report_raw, dict):
+            raise ValueError("BenchmarkTrace.report must be a mapping")
+        requests_raw = data.get("requests", [])
+        if not isinstance(requests_raw, list):
+            raise ValueError("BenchmarkTrace.requests must be a list")
+        return cls(
+            schema_version=str(data["schema_version"]),
+            scenario=str(data["scenario"]),
+            target_url=str(data["target_url"]),
+            provenance=TraceProvenance.from_dict(prov_raw),
+            report=BenchmarkReport.from_dict(report_raw),
+            requests=[RequestTraceRecord.from_dict(item) for item in requests_raw],
+        )
+
+
+@dataclass(slots=True)
+class ParityMetricDelta:
+    metric: str
+    measured: float | None
+    simulated: float | None
+    abs_diff: float | None
+    rel_error_pct: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ParityMetricDelta:
+        return cls(
+            metric=str(data["metric"]),
+            measured=_opt_float(data, "measured"),
+            simulated=_opt_float(data, "simulated"),
+            abs_diff=_opt_float(data, "abs_diff"),
+            rel_error_pct=_opt_float(data, "rel_error_pct"),
+        )
+
+
+@dataclass(slots=True)
+class SimSummarySnapshot:
+    strategy: str
+    simulated: bool
+    cost_model_version: str
+    total_requests: int
+    completed_requests: int
+    makespan_ms: float
+    rps: float
+    output_tokens_per_sec: float
+    ttft_p50_ms: float | None
+    ttft_p95_ms: float | None
+    tpot_p50_ms: float | None
+    tpot_p95_ms: float | None
+    e2e_p95_ms: float | None
+    avg_decode_batch_size: float = 0.0
+    prefix_token_hit_rate: float = 0.0
+    kv_peak_physical_blocks: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SimSummarySnapshot:
+        simulated = _require_bool(data["simulated"], "SimSummarySnapshot.simulated")
+        if not simulated:
+            raise ValueError("SimSummarySnapshot.simulated must be True")
+        return cls(
+            strategy=str(data["strategy"]),
+            simulated=simulated,
+            cost_model_version=str(data["cost_model_version"]),
+            total_requests=int(data["total_requests"]),
+            completed_requests=int(data["completed_requests"]),
+            makespan_ms=float(data["makespan_ms"]),
+            rps=float(data["rps"]),
+            output_tokens_per_sec=float(data["output_tokens_per_sec"]),
+            ttft_p50_ms=_opt_float(data, "ttft_p50_ms"),
+            ttft_p95_ms=_opt_float(data, "ttft_p95_ms"),
+            tpot_p50_ms=_opt_float(data, "tpot_p50_ms"),
+            tpot_p95_ms=_opt_float(data, "tpot_p95_ms"),
+            e2e_p95_ms=_opt_float(data, "e2e_p95_ms"),
+            avg_decode_batch_size=float(data.get("avg_decode_batch_size", 0.0)),
+            prefix_token_hit_rate=float(data.get("prefix_token_hit_rate", 0.0)),
+            kv_peak_physical_blocks=int(data.get("kv_peak_physical_blocks", 0)),
+        )
+
+
+@dataclass(slots=True)
+class ParityRules:
+    max_makespan_err_pct: float | None = None
+    max_ttft_p50_err_pct: float | None = None
+    max_ttft_p95_err_pct: float | None = None
+    max_tpot_p50_err_pct: float | None = None
+    max_e2e_p95_err_pct: float | None = None
+    max_throughput_err_pct: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ParityRules:
+        return cls(
+            max_makespan_err_pct=_opt_float(data, "max_makespan_err_pct"),
+            max_ttft_p50_err_pct=_opt_float(data, "max_ttft_p50_err_pct"),
+            max_ttft_p95_err_pct=_opt_float(data, "max_ttft_p95_err_pct"),
+            max_tpot_p50_err_pct=_opt_float(data, "max_tpot_p50_err_pct"),
+            max_e2e_p95_err_pct=_opt_float(data, "max_e2e_p95_err_pct"),
+            max_throughput_err_pct=_opt_float(data, "max_throughput_err_pct"),
+        )
+
+
+@dataclass(slots=True)
+class ParityStepComparison:
+    concurrency: int
+    measured_rps: float
+    measured_tok_s: float
+    measured_ttft_p50_ms: float | None
+    measured_ttft_p95_ms: float | None
+    measured_tpot_p50_ms: float | None
+    measured_e2e_p95_ms: float | None
+    simulated_cb: SimSummarySnapshot | None = None
+    simulated_fcfs: SimSummarySnapshot | None = None
+    deltas: list[ParityMetricDelta] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "concurrency": self.concurrency,
+            "measured_rps": self.measured_rps,
+            "measured_tok_s": self.measured_tok_s,
+            "measured_ttft_p50_ms": self.measured_ttft_p50_ms,
+            "measured_ttft_p95_ms": self.measured_ttft_p95_ms,
+            "measured_tpot_p50_ms": self.measured_tpot_p50_ms,
+            "measured_e2e_p95_ms": self.measured_e2e_p95_ms,
+            "simulated_cb": self.simulated_cb.to_dict() if self.simulated_cb is not None else None,
+            "simulated_fcfs": (
+                self.simulated_fcfs.to_dict() if self.simulated_fcfs is not None else None
+            ),
+            "deltas": [item.to_dict() for item in self.deltas],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ParityStepComparison:
+        cb_raw = data.get("simulated_cb")
+        fcfs_raw = data.get("simulated_fcfs")
+        deltas_raw = data.get("deltas", [])
+        if not isinstance(deltas_raw, list):
+            raise ValueError("ParityStepComparison.deltas must be a list")
+        return cls(
+            concurrency=int(data["concurrency"]),
+            measured_rps=float(data["measured_rps"]),
+            measured_tok_s=float(data["measured_tok_s"]),
+            measured_ttft_p50_ms=_opt_float(data, "measured_ttft_p50_ms"),
+            measured_ttft_p95_ms=_opt_float(data, "measured_ttft_p95_ms"),
+            measured_tpot_p50_ms=_opt_float(data, "measured_tpot_p50_ms"),
+            measured_e2e_p95_ms=_opt_float(data, "measured_e2e_p95_ms"),
+            simulated_cb=SimSummarySnapshot.from_dict(cb_raw) if cb_raw is not None else None,
+            simulated_fcfs=(
+                SimSummarySnapshot.from_dict(fcfs_raw) if fcfs_raw is not None else None
+            ),
+            deltas=[ParityMetricDelta.from_dict(item) for item in deltas_raw],
+        )
+
+
+@dataclass(slots=True)
+class ParityReport:
+    schema_version: str
+    kind: str
+    title: str
+    measured_source: str
+    simulated_source: str
+    cost_model_version: str
+    provenance: TraceProvenance
+    passed: bool
+    rules: ParityRules = field(default_factory=ParityRules)
+    measured_report: BenchmarkReport | None = None
+    simulated_cb: SimSummarySnapshot | None = None
+    simulated_fcfs: SimSummarySnapshot | None = None
+    deltas: list[ParityMetricDelta] = field(default_factory=list)
+    steps: list[ParityStepComparison] = field(default_factory=list)
+    measured_peak_concurrency: int | None = None
+    simulated_peak_concurrency: int | None = None
+    failures: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "kind": self.kind,
+            "title": self.title,
+            "measured_source": self.measured_source,
+            "simulated_source": self.simulated_source,
+            "cost_model_version": self.cost_model_version,
+            "provenance": self.provenance.to_dict(),
+            "passed": self.passed,
+            "rules": self.rules.to_dict(),
+            "measured_report": (
+                self.measured_report.to_dict() if self.measured_report is not None else None
+            ),
+            "simulated_cb": self.simulated_cb.to_dict() if self.simulated_cb is not None else None,
+            "simulated_fcfs": (
+                self.simulated_fcfs.to_dict() if self.simulated_fcfs is not None else None
+            ),
+            "deltas": [item.to_dict() for item in self.deltas],
+            "steps": [item.to_dict() for item in self.steps],
+            "measured_peak_concurrency": self.measured_peak_concurrency,
+            "simulated_peak_concurrency": self.simulated_peak_concurrency,
+            "failures": list(self.failures),
+            "notes": list(self.notes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ParityReport:
+        kind = str(data["kind"])
+        if kind not in ("single", "ladder"):
+            raise ValueError(f"ParityReport.kind must be 'single' or 'ladder', got {kind!r}")
+        passed = _require_bool(data["passed"], "ParityReport.passed")
+        prov_raw = data["provenance"]
+        if not isinstance(prov_raw, dict):
+            raise ValueError("ParityReport.provenance must be a mapping")
+        rules_raw = data.get("rules", {})
+        if not isinstance(rules_raw, dict):
+            raise ValueError("ParityReport.rules must be a mapping")
+        measured_raw = data.get("measured_report")
+        cb_raw = data.get("simulated_cb")
+        fcfs_raw = data.get("simulated_fcfs")
+        deltas_raw = data.get("deltas", [])
+        steps_raw = data.get("steps", [])
+        if not isinstance(deltas_raw, list) or not isinstance(steps_raw, list):
+            raise ValueError("ParityReport.deltas and steps must be lists")
+        return cls(
+            schema_version=str(data["schema_version"]),
+            kind=kind,
+            title=str(data["title"]),
+            measured_source=str(data["measured_source"]),
+            simulated_source=str(data["simulated_source"]),
+            cost_model_version=str(data["cost_model_version"]),
+            provenance=TraceProvenance.from_dict(prov_raw),
+            passed=passed,
+            rules=ParityRules.from_dict(rules_raw),
+            measured_report=(
+                BenchmarkReport.from_dict(measured_raw) if measured_raw is not None else None
+            ),
+            simulated_cb=SimSummarySnapshot.from_dict(cb_raw) if cb_raw is not None else None,
+            simulated_fcfs=(
+                SimSummarySnapshot.from_dict(fcfs_raw) if fcfs_raw is not None else None
+            ),
+            deltas=[ParityMetricDelta.from_dict(item) for item in deltas_raw],
+            steps=[ParityStepComparison.from_dict(item) for item in steps_raw],
+            measured_peak_concurrency=_opt_int(data, "measured_peak_concurrency"),
+            simulated_peak_concurrency=_opt_int(data, "simulated_peak_concurrency"),
+            failures=[str(item) for item in list(data.get("failures", []))],
+            notes=[str(item) for item in list(data.get("notes", []))],
+        )

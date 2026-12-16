@@ -45,6 +45,9 @@ markers = [
     "v6_dashboard: V6A offline HTML/SVG dashboard acceptance (pi)",
     "v6_dataset: V6B real-world JSONL dataset & reasoning split acceptance (Claude Code)",
     "v6_ci_gate: V6C CI gate exporter & E2E red-team acceptance (Codex CLI)",
+    "v7_real_target: V7A real model target probe, llama-server lifecycle & trace engine (Claude Code)",
+    "v7_sim_bridge: V7B llm_server replay bridge & sim-to-real parity audit (Codex CLI)",
+    "v7_dashboard: V7C real-vs-sim offline HTML/SVG parity dashboard (pi)",
 ]
 
 [tool.ruff]

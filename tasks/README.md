@@ -74,3 +74,13 @@
 | [V6A-pi-dashboard.md](V6A-pi-dashboard.md) | `pi`（`v4.1-flash-fast`） | `feat/v6a-pi-dashboard` | `dashboard.py` 离线单文件 HTML/SVG 交互式战报 | 9.6 | `done`（已合入 + 挂接 `infer-bench report`） |
 | [V6B-claude-dataset.md](V6B-claude-dataset.md) | Claude Code（`v4.1-flash-fast[1m]`） | `feat/v6b-claude-dataset` | `dataset.py` 真实 JSONL 负载集采样与思维链拆分 | 9.4 | `done`（已合入 `main`） |
 | [V6C-codex-ci-redteam.md](V6C-codex-ci-redteam.md) | Codex CLI（`v4.1-flash-fast`） | `feat/v6c-codex-ci-redteam` | `ci_gate.py` JUnit/GitHub 门禁与 `v6_e2e_redteam.py` | 9.8 | `done`（已合入 + 挂接 `infer-bench ci-gate`） |
+
+## v7 · 真实模型接入 × `llm_server` 联动对账（标准非 `fast` 模型，三线零冲突并行）
+
+> 前置已完成：`/Users/yunni/Projects/llm_server/src/cli/replay.ts`（+ `test/replay.test.ts`，`pnpm check` 115 全绿）以及 `SPEC.md` §12、`schemas.py`、`tests/acceptance/test_v7_acceptance.py` 锁定契约。
+
+| 任务单 | 负责 Agent（禁用 `fast`） | 分支名 | 专属交付 | 状态 |
+|---|---|---|---|---|
+| [V7A-claude-real-target.md](V7A-claude-real-target.md) | Claude Code（标准主力模型） | `feat/v7a-claude-real-target` | `real_target.py` 真实目标探活、`llama-server` 托管、数据集直通与逐请求 Trace | `ready` |
+| [V7B-codex-sim-bridge.md](V7B-codex-sim-bridge.md) | Codex CLI（标准主力模型） | `feat/v7b-codex-sim-bridge` | `sim_bridge.py` `llm_server` 回放桥、Real vs Sim 对账与 `v7_sim_parity_audit.py` | `ready` |
+| [V7C-pi-parity-dashboard.md](V7C-pi-parity-dashboard.md) | `pi`（标准主力模型） | `feat/v7c-pi-parity-dashboard` | `parity_dashboard.py` Real vs Sim 单次/阶梯离线 HTML/SVG 战报 | `ready` |

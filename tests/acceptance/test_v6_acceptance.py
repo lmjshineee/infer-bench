@@ -93,6 +93,8 @@ def _sample_suite_report(*, secret: str = "") -> SuiteReport:
             SuiteCaseResult(
                 case="short",
                 engine="python",
+                rounds_total=3,
+                rounds_measured=2,
                 passed=True,
                 median_report=_sample_run_report(scenario="short", ttft_p95=30.0, tok_s=900.0),
                 failures=[],
@@ -100,6 +102,8 @@ def _sample_suite_report(*, secret: str = "") -> SuiteReport:
             SuiteCaseResult(
                 case="short",
                 engine="rust",
+                rounds_total=3,
+                rounds_measured=2,
                 passed=False,
                 median_report=_sample_run_report(
                     scenario="short", ttft_p95=95.0, tok_s=1500.0, error_rate=0.1

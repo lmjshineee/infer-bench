@@ -50,6 +50,7 @@ from infer_bench.schemas import (
     LatencyStats,
     MockConfig,
 )
+from infer_bench.suite import load_suite, render_suite_markdown, run_suite
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
@@ -84,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Load-test an OpenAI-compatible streaming endpoint and gate SLO regressions.",
     )
     subparsers = parser.add_subparsers(
-        dest="command", required=True, metavar="{engines,mock,run,compare}"
+        dest="command", required=True, metavar="{engines,mock,run,compare,suite}"
     )
 
     engines = subparsers.add_parser(
@@ -180,6 +181,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.01,
         help="allowed candidate error rate ratio (default: 0.01)",
     )
+
+    suite = subparsers.add_parser(
+        "suite",
+        help="run a multi-engine, multi-round benchmark matrix",
+        description="Run a YAML-configured benchmark suite and write JSON/Markdown reports.",
+    )
+    suite.add_argument("--config", required=True, help="path to the suite YAML file")
+    suite.add_argument("--out-dir", required=True, help="directory for suite artifacts")
+    suite.add_argument(
+        "--target",
+        default=None,
+        help="base URL override for all cases (defaults to suite YAML target)",
+    )
+    suite.add_argument("--api-key", default=None, help="bearer token sent to the target")
     return parser
 
 
@@ -192,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
     except CLIUsageError as exc:
+        effective_argv = sys.argv[1:] if argv is None else argv
+        if effective_argv and effective_argv[0] == "suite":
+            return _fail(str(exc))
         parser.print_usage(sys.stderr)
         return _fail(str(exc))
 
@@ -201,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_mock(args)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "suite":
+        return _cmd_suite(args)
     return _cmd_compare(args)
 
 
@@ -504,6 +524,65 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     result = compare_reports(baseline, candidate, rules)
     _print_compare_summary(baseline, candidate, rules, result)
     return EXIT_OK if result.passed else EXIT_SLO_REGRESSION
+
+
+# --------------------------------------------------------------------------- suite
+
+
+def _redact_api_key(message: str, api_key: str | None) -> str:
+    return message.replace(api_key, "***") if api_key else message
+
+
+def _single_line(message: str) -> str:
+    return " ".join(message.split())
+
+
+def _cmd_suite(args: argparse.Namespace) -> int:
+    try:
+        config = load_suite(args.config)
+    except FileNotFoundError:
+        return _fail(
+            _redact_api_key(
+                _single_line(f"suite config file not found: {args.config}"), args.api_key
+            )
+        )
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return _fail(
+            _redact_api_key(
+                _single_line(f"invalid suite config {args.config}: {exc}"), args.api_key
+            )
+        )
+
+    try:
+        report = run_suite(
+            config,
+            out_dir=args.out_dir,
+            target_url=args.target,
+            api_key=args.api_key,
+        )
+    except KeyboardInterrupt:
+        return _fail("benchmark suite interrupted before artifacts were written")
+    except (
+        EngineUnavailableError,
+        EngineExecutionError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        yaml.YAMLError,
+    ) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    out_dir = Path(args.out_dir)
+    rendered = render_suite_markdown(report)
+    output = (
+        rendered.rstrip("\n")
+        + f"\nsummary written to: {out_dir / 'summary.json'}"
+        + f"\nreport written to: {out_dir / 'report.md'}\n"
+    )
+    sys.stdout.write(_redact_api_key(output, args.api_key))
+    return EXIT_OK if report.passed else EXIT_SLO_REGRESSION
 
 
 if __name__ == "__main__":

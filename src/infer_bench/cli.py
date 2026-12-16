@@ -17,10 +17,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import math
 import signal
 import sys
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -48,6 +53,14 @@ from infer_bench.engines import (
 )
 from infer_bench.mock_server import MockSSEServer
 from infer_bench.parity_dashboard import detect_parity_report, write_parity_html
+from infer_bench.profiles import (
+    TargetProfile,
+    delete_profile,
+    load_profiles,
+    resolve_connection,
+    resolve_profiles_path,
+    save_profile,
+)
 from infer_bench.real_target import (
     load_trace,
     probe_target,
@@ -62,6 +75,7 @@ from infer_bench.schemas import (
     LatencyStats,
     MockConfig,
     ParityRules,
+    ScenarioConfig,
     SweepSloRules,
     TraceProvenance,
 )
@@ -111,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{engines,mock,probe,run,compare,suite,sweep,parity,report,ci-gate}",
+        metavar="{engines,mock,profile,probe,run,compare,suite,sweep,parity,report,ci-gate}",
     )
 
     engines = subparsers.add_parser(
@@ -163,13 +177,82 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit path to a native mock engine binary",
     )
 
+    profile = subparsers.add_parser(
+        "profile",
+        help="manage saved local target profiles (~/.config/infer-bench/profiles.yaml, 0600)",
+        description="Save, list, or delete named target/API-key connection profiles.",
+    )
+    profile_sub = profile.add_subparsers(
+        dest="profile_command",
+        required=True,
+        metavar="{set,list,delete}",
+    )
+    profile_set = profile_sub.add_parser(
+        "set",
+        help="create or update a saved target profile",
+    )
+    profile_set.add_argument("name", help="profile name (e.g. opencode-go, local-llama)")
+    profile_set.add_argument("--target", required=True, help="base URL of the target server")
+    profile_set.add_argument(
+        "--api-key",
+        default=None,
+        help="bearer token to store (if omitted, prompts securely without echo)",
+    )
+    profile_set.add_argument(
+        "--api-key-env",
+        default=None,
+        help="environment variable name to read the API key from at runtime",
+    )
+    profile_set.add_argument(
+        "--no-api-key",
+        action="store_true",
+        help="save profile without an API key (skip interactive prompt)",
+    )
+    profile_set.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        help="default HTTP header in 'Name: Value' format (repeatable)",
+    )
+
+    profile_list = profile_sub.add_parser(
+        "list",
+        help="list saved profiles with redacted auth summaries",
+    )
+    profile_list.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print saved profiles as secret-free JSON",
+    )
+
+    profile_delete = profile_sub.add_parser(
+        "delete",
+        help="delete a saved profile",
+    )
+    profile_delete.add_argument("name", help="profile name to delete")
+
     probe = subparsers.add_parser(
         "probe",
         help="probe an OpenAI-compatible or llama-server target endpoint",
         description="Inspect /v1/models and optional /health & /slots on a target server.",
     )
-    probe.add_argument("--target", required=True, help="base URL of the target server")
+    probe.add_argument(
+        "--profile",
+        default=None,
+        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
+    )
+    probe.add_argument(
+        "--target",
+        default=None,
+        help="base URL of the target server (optional when --profile is set)",
+    )
     probe.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    probe.add_argument(
+        "--api-key-env",
+        default=None,
+        help="read bearer token from the named environment variable",
+    )
     probe.add_argument(
         "--timeout",
         type=float,
@@ -191,9 +274,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = subparsers.add_parser("run", help="run a load test from a YAML scenario")
     run.add_argument("--scenario", required=True, help="path to the scenario YAML file")
-    run.add_argument("--target", required=True, help="base URL of the target server")
+    run.add_argument(
+        "--profile",
+        default=None,
+        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
+    )
+    run.add_argument(
+        "--target",
+        default=None,
+        help="base URL of the target server (optional when --profile is set)",
+    )
     run.add_argument("--out", required=True, help="path of the JSON report to write")
     run.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    run.add_argument(
+        "--api-key-env",
+        default=None,
+        help="read bearer token from the named environment variable",
+    )
     run.add_argument(
         "--engine",
         choices=RUN_ENGINE_CHOICES,
@@ -281,11 +378,21 @@ def build_parser() -> argparse.ArgumentParser:
     suite.add_argument("--config", required=True, help="path to the suite YAML file")
     suite.add_argument("--out-dir", required=True, help="directory for suite artifacts")
     suite.add_argument(
+        "--profile",
+        default=None,
+        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
+    )
+    suite.add_argument(
         "--target",
         default=None,
-        help="base URL override for all cases (defaults to suite YAML target)",
+        help="base URL override for all cases (defaults to profile or suite YAML target)",
     )
     suite.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    suite.add_argument(
+        "--api-key-env",
+        default=None,
+        help="read bearer token from the named environment variable",
+    )
 
     sweep = subparsers.add_parser(
         "sweep",
@@ -294,7 +401,16 @@ def build_parser() -> argparse.ArgumentParser:
         "write JSON/Markdown capacity reports.",
     )
     sweep.add_argument("--scenario", required=True, help="path to the scenario YAML file")
-    sweep.add_argument("--target", required=True, help="base URL of the target server")
+    sweep.add_argument(
+        "--profile",
+        default=None,
+        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
+    )
+    sweep.add_argument(
+        "--target",
+        default=None,
+        help="base URL of the target server (optional when --profile is set)",
+    )
     sweep.add_argument(
         "--concurrencies",
         required=True,
@@ -313,6 +429,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit path to a native run engine binary",
     )
     sweep.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    sweep.add_argument(
+        "--api-key-env",
+        default=None,
+        help="read bearer token from the named environment variable",
+    )
     sweep.add_argument(
         "--max-ttft-p95-ms",
         type=float,
@@ -486,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
             "ci-gate",
             "probe",
             "parity",
+            "profile",
         ):
             return _fail(_redact_api_key(_single_line(str(exc)), secret))
         parser.print_usage(sys.stderr)
@@ -495,6 +617,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_engines(args)
     if args.command == "mock":
         return _cmd_mock(args)
+    if args.command == "profile":
+        return _cmd_profile(args)
     if args.command == "probe":
         return _cmd_probe(args)
     if args.command == "run":
@@ -617,7 +741,7 @@ async def _serve_mock(config: MockConfig) -> None:
             loop.remove_signal_handler(sig)
 
 
-# --------------------------------------------------------------------------- probe
+# --------------------------------------------------------------------------- profile & probe
 
 
 def _parse_header_flags(raw_headers: list[str]) -> dict[str, str]:
@@ -634,23 +758,162 @@ def _parse_header_flags(raw_headers: list[str]) -> dict[str, str]:
     return headers
 
 
-def _cmd_probe(args: argparse.Namespace) -> int:
+def _merge_headers(
+    base: Mapping[str, str], override: Mapping[str, str]
+) -> dict[str, str]:
+    merged: dict[str, str] = dict(base)
+    for key, value in override.items():
+        for existing in [name for name in merged if name.lower() == key.lower()]:
+            del merged[existing]
+        merged[key] = value
+    return merged
+
+
+def _normalize_engine_target(target_url: str) -> str:
+    """Strip a trailing '/v1' so engines that append '/v1/chat/completions' avoid '/v1/v1'."""
+    cleaned = target_url.rstrip("/")
+    if cleaned.endswith("/v1"):
+        return cleaned[:-3]
+    return cleaned
+
+
+@contextmanager
+def _scenario_path_with_headers(
+    scenario_path: str | Path,
+    scenario: ScenarioConfig,
+    profile_headers: Mapping[str, str],
+) -> Iterator[Path]:
+    """Yield original scenario path, or a temp YAML copy when profile headers are merged."""
+    if not profile_headers:
+        yield Path(scenario_path)
+        return
+    merged_headers = _merge_headers(profile_headers, scenario.extra_headers)
+    payload = {
+        "name": scenario.name,
+        "model": scenario.model,
+        "num_requests": scenario.num_requests,
+        "max_concurrency": scenario.max_concurrency,
+        "arrival_rate_rps": scenario.arrival_rate_rps,
+        "prompt_chars": scenario.prompt_chars,
+        "shared_prefix_ratio": scenario.shared_prefix_ratio,
+        "max_tokens": scenario.max_tokens,
+        "timeout_s": scenario.timeout_s,
+        "seed": scenario.seed,
+        "warmup_requests": scenario.warmup_requests,
+        "include_usage": scenario.include_usage,
+        "extra_headers": merged_headers,
+    }
+    with tempfile.TemporaryDirectory(prefix="infer-bench-profile-") as tmp_dir:
+        temp_path = Path(tmp_dir) / Path(scenario_path).name
+        temp_path.write_text(
+            yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        yield temp_path
+
+
+def _cmd_profile(args: argparse.Namespace) -> int:
+    if args.profile_command == "list":
+        try:
+            profiles = load_profiles()
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            return _fail(_single_line(str(exc)))
+        if args.as_json:
+            payload = [profiles[name].to_public_dict() for name in sorted(profiles)]
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return EXIT_OK
+        if not profiles:
+            print(f"no profiles saved ({resolve_profiles_path()})")
+            return EXIT_OK
+        print(f"{'profile':<18}{'auth':<18}{'headers':<18}target")
+        print("-" * _RULE_WIDTH)
+        for name in sorted(profiles):
+            prof = profiles[name]
+            hdr_names = ",".join(prof.extra_headers.keys()) if prof.extra_headers else "-"
+            print(f"{prof.name:<18}{prof.auth_summary():<18}{hdr_names:<18}{prof.target}")
+        return EXIT_OK
+
+    if args.profile_command == "delete":
+        try:
+            deleted = delete_profile(args.name)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            return _fail(_single_line(str(exc)))
+        if not deleted:
+            return _fail(f"profile {args.name!r} not found")
+        print(f"profile '{args.name}' deleted")
+        return EXIT_OK
+
+    # profile set
+    auth_flags = sum(
+        (
+            args.api_key is not None,
+            args.api_key_env is not None,
+            bool(args.no_api_key),
+        )
+    )
+    if auth_flags > 1:
+        return _fail(
+            _redact_api_key(
+                "specify at most one of --api-key, --api-key-env, or --no-api-key",
+                args.api_key,
+            )
+        )
+
+    entered_secret: str | None = args.api_key
     try:
         headers = _parse_header_flags(list(args.header or []))
+        if auth_flags == 0:
+            raw_key = getpass.getpass(
+                f"API key for profile '{args.name}' (leave blank for none): "
+            )
+            entered_secret = raw_key if raw_key else None
+        profile = TargetProfile(
+            name=args.name,
+            target=args.target,
+            api_key=entered_secret,
+            api_key_env=args.api_key_env,
+            extra_headers=headers,
+        )
+        saved_path = save_profile(profile)
+    except KeyboardInterrupt:
+        return _fail("profile setup cancelled")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), entered_secret))
+
+    print(
+        f"profile '{profile.name}' saved to {saved_path} "
+        f"(permissions: 0600, auth: {profile.auth_summary()})"
+    )
+    return EXIT_OK
+
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    effective_api_key: str | None = args.api_key
+    try:
+        effective_target, effective_api_key, profile_headers = resolve_connection(
+            target=args.target,
+            api_key=args.api_key,
+            api_key_env=args.api_key_env,
+            profile_name=args.profile,
+            require_target=True,
+        )
+        assert effective_target is not None
+        cli_headers = _parse_header_flags(list(args.header or []))
+        headers = _merge_headers(profile_headers, cli_headers)
         info = asyncio.run(
             probe_target(
-                args.target,
-                api_key=args.api_key,
+                effective_target,
+                api_key=effective_api_key,
                 extra_headers=headers or None,
                 timeout_s=args.timeout,
             )
         )
-    except (ValueError, RuntimeError, OSError) as exc:
-        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+    except (ValueError, RuntimeError, OSError, yaml.YAMLError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
 
     if args.as_json:
         output = json.dumps(info.to_dict(), indent=2, ensure_ascii=False) + "\n"
-        sys.stdout.write(_redact_api_key(output, args.api_key))
+        sys.stdout.write(_redact_api_key(output, effective_api_key))
         return EXIT_OK
 
     lines = [
@@ -663,7 +926,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     if info.slots_total is not None:
         lines.append(f"{'slots':<18}{info.slots_idle}/{info.slots_total} idle")
     lines.append("=" * _RULE_WIDTH)
-    sys.stdout.write(_redact_api_key("\n".join(lines) + "\n", args.api_key))
+    sys.stdout.write(_redact_api_key("\n".join(lines) + "\n", effective_api_key))
     return EXIT_OK
 
 
@@ -685,6 +948,19 @@ def _uses_real_target_mode(args: argparse.Namespace) -> bool:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    effective_api_key: str | None = args.api_key
+    try:
+        effective_target, effective_api_key, profile_headers = resolve_connection(
+            target=args.target,
+            api_key=args.api_key,
+            api_key_env=args.api_key_env,
+            profile_name=args.profile,
+            require_target=True,
+        )
+        assert effective_target is not None
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
+
     try:
         scenario = load_scenario(args.scenario)
     except FileNotFoundError:
@@ -715,12 +991,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     shared_prefix=args.shared_prefix,
                 )
             except (OSError, ValueError) as exc:
-                return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+                return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
 
+        effective_scenario = (
+            replace(
+                scenario,
+                extra_headers=_merge_headers(profile_headers, scenario.extra_headers),
+            )
+            if profile_headers
+            else scenario
+        )
         provenance = TraceProvenance(
             source="measured",
             runtime="openai-compatible",
-            model=scenario.model,
+            model=effective_scenario.model,
             dataset_path=str(args.dataset) if args.dataset is not None else None,
             temperature=args.temperature,
             cache_prompt=args.cache_prompt,
@@ -730,9 +1014,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         try:
             trace = asyncio.run(
                 run_real_benchmark(
-                    scenario,
-                    args.target,
-                    api_key=args.api_key,
+                    effective_scenario,
+                    effective_target,
+                    api_key=effective_api_key,
                     samples=samples,
                     temperature=args.temperature,
                     cache_prompt=args.cache_prompt,
@@ -742,19 +1026,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             report_text = json.dumps(trace.report.to_dict(), indent=2, ensure_ascii=False) + "\n"
-            out_path.write_text(_redact_api_key(report_text, args.api_key), encoding="utf-8")
+            out_path.write_text(
+                _redact_api_key(report_text, effective_api_key), encoding="utf-8"
+            )
             if args.trace_out is not None:
-                write_trace(trace, args.trace_out, api_key=args.api_key)
+                write_trace(trace, args.trace_out, api_key=effective_api_key)
         except KeyboardInterrupt:
             return _fail("benchmark run interrupted before the report was written")
         except (OSError, ValueError, RuntimeError) as exc:
             detail = _single_line(f"benchmark run failed: {exc}")
-            return _fail(_redact_api_key(detail, args.api_key))
+            return _fail(_redact_api_key(detail, effective_api_key))
 
         _print_report_summary(trace.report, engine_name="python (real-target)")
-        print(_redact_api_key(f"report written to: {out_path}", args.api_key))
+        print(_redact_api_key(f"report written to: {out_path}", effective_api_key))
         if args.trace_out is not None:
-            print(_redact_api_key(f"trace written to: {args.trace_out}", args.api_key))
+            print(_redact_api_key(f"trace written to: {args.trace_out}", effective_api_key))
         return EXIT_OK
 
     try:
@@ -763,21 +1049,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return _fail(str(exc))
 
     out_path = Path(args.out)
+    engine_target = _normalize_engine_target(effective_target)
     try:
-        report = run_with_engine(
-            engine,
-            scenario_path=args.scenario,
-            target_url=args.target,
-            out_path=out_path,
-            api_key=args.api_key,
-        )
+        with _scenario_path_with_headers(args.scenario, scenario, profile_headers) as scen_path:
+            report = run_with_engine(
+                engine,
+                scenario_path=scen_path,
+                target_url=engine_target,
+                out_path=out_path,
+                api_key=effective_api_key,
+            )
     except KeyboardInterrupt:
         return _fail("benchmark run interrupted before the report was written")
     except (EngineUnavailableError, EngineExecutionError, OSError, ValueError) as exc:
-        return _fail(f"benchmark run failed: {exc}")
+        return _fail(_redact_api_key(f"benchmark run failed: {exc}", effective_api_key))
 
     _print_report_summary(report, engine_name=engine.name)
-    print(f"report written to: {out_path}")
+    print(_redact_api_key(f"report written to: {out_path}", effective_api_key))
     return EXIT_OK
 
 
@@ -964,27 +1252,42 @@ def _extract_api_key(argv: list[str]) -> str | None:
 
 
 def _cmd_suite(args: argparse.Namespace) -> int:
+    effective_api_key: str | None = args.api_key
+    try:
+        effective_target, effective_api_key, _profile_headers = resolve_connection(
+            target=args.target,
+            api_key=args.api_key,
+            api_key_env=args.api_key_env,
+            profile_name=args.profile,
+            require_target=False,
+        )
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
+
     try:
         config = load_suite(args.config)
     except FileNotFoundError:
         return _fail(
             _redact_api_key(
-                _single_line(f"suite config file not found: {args.config}"), args.api_key
+                _single_line(f"suite config file not found: {args.config}"), effective_api_key
             )
         )
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return _fail(
             _redact_api_key(
-                _single_line(f"invalid suite config {args.config}: {exc}"), args.api_key
+                _single_line(f"invalid suite config {args.config}: {exc}"), effective_api_key
             )
         )
 
+    engine_target = (
+        _normalize_engine_target(effective_target) if effective_target is not None else None
+    )
     try:
         report = run_suite(
             config,
             out_dir=args.out_dir,
-            target_url=args.target,
-            api_key=args.api_key,
+            target_url=engine_target,
+            api_key=effective_api_key,
         )
     except KeyboardInterrupt:
         return _fail("benchmark suite interrupted before artifacts were written")
@@ -998,7 +1301,7 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         AttributeError,
         yaml.YAMLError,
     ) as exc:
-        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
 
     out_dir = Path(args.out_dir)
     rendered = render_suite_markdown(report)
@@ -1007,7 +1310,7 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         + f"\nsummary written to: {out_dir / 'summary.json'}"
         + f"\nreport written to: {out_dir / 'report.md'}\n"
     )
-    sys.stdout.write(_redact_api_key(output, args.api_key))
+    sys.stdout.write(_redact_api_key(output, effective_api_key))
     return EXIT_OK if report.passed else EXIT_SLO_REGRESSION
 
 
@@ -1015,10 +1318,19 @@ def _cmd_suite(args: argparse.Namespace) -> int:
 
 
 def _cmd_sweep(args: argparse.Namespace) -> int:
+    effective_api_key: str | None = args.api_key
     try:
+        effective_target, effective_api_key, profile_headers = resolve_connection(
+            target=args.target,
+            api_key=args.api_key,
+            api_key_env=args.api_key_env,
+            profile_name=args.profile,
+            require_target=True,
+        )
+        assert effective_target is not None
         concurrencies = parse_concurrencies(args.concurrencies)
-    except (TypeError, ValueError) as exc:
-        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
 
     rules = SweepSloRules(
         max_ttft_p95_ms=args.max_ttft_p95_ms,
@@ -1026,18 +1338,34 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         max_e2e_p95_ms=args.max_e2e_p95_ms,
         max_error_rate=args.max_error_rate,
     )
+    engine_target = _normalize_engine_target(effective_target)
     try:
-        report = run_sweep(
-            args.scenario,
-            target_url=args.target,
-            concurrencies=concurrencies,
-            out_dir=args.out_dir,
-            engine=args.engine,
-            engine_bin=args.engine_bin,
-            api_key=args.api_key,
-            rules=rules,
-            stop_on_violation=args.stop_on_violation,
-        )
+        if profile_headers:
+            scenario = load_scenario(args.scenario)
+            with _scenario_path_with_headers(args.scenario, scenario, profile_headers) as scen_path:
+                report = run_sweep(
+                    scen_path,
+                    target_url=engine_target,
+                    concurrencies=concurrencies,
+                    out_dir=args.out_dir,
+                    engine=args.engine,
+                    engine_bin=args.engine_bin,
+                    api_key=effective_api_key,
+                    rules=rules,
+                    stop_on_violation=args.stop_on_violation,
+                )
+        else:
+            report = run_sweep(
+                args.scenario,
+                target_url=engine_target,
+                concurrencies=concurrencies,
+                out_dir=args.out_dir,
+                engine=args.engine,
+                engine_bin=args.engine_bin,
+                api_key=effective_api_key,
+                rules=rules,
+                stop_on_violation=args.stop_on_violation,
+            )
     except KeyboardInterrupt:
         return _fail("benchmark sweep interrupted before artifacts were written")
     except (
@@ -1050,7 +1378,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         AttributeError,
         yaml.YAMLError,
     ) as exc:
-        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
 
     out_dir = Path(args.out_dir)
     rendered = render_sweep_markdown(report)
@@ -1059,7 +1387,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         + f"\nsummary written to: {out_dir / 'summary.json'}"
         + f"\nreport written to: {out_dir / 'report.md'}\n"
     )
-    sys.stdout.write(_redact_api_key(output, args.api_key))
+    sys.stdout.write(_redact_api_key(output, effective_api_key))
     return EXIT_OK if report.max_safe_concurrency is not None else EXIT_SLO_REGRESSION
 
 

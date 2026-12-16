@@ -126,8 +126,9 @@ uv run infer-bench ci-gate \
 |---|---|---|---|
 | `engines` | 查看 `python` / `rust` / `cpp` 可用状态、模式与路径 | `[--json]` | `0` / `1` |
 | `mock` | 启动确定性本地 Mock SSE 服务端（支持前缀缓存与故障注入） | `[--host] [--port] [--ttft-ms] [--itl-ms] [--output-tokens] [--prefix-factor] [--fail-rate] [--disconnect-after-tokens] [--engine python\|rust\|auto] [--engine-bin]` | `0` / `1` |
-| `probe` | 探测真实 OpenAI 兼容或 `llama-server` 目标（`/v1/models` + 可选 `/health`、`/slots`） | `--target [--api-key] [--timeout] [--header "K: V"] [--json]` | `0` / `1` |
-| `run` | 按 YAML 场景压测目标服务并写出 `BenchmarkReport` JSON（支持真实 JSONL 数据集与逐请求 Trace） | `--scenario --target --out [--api-key] [--engine] [--dataset] [--dataset-bucket] [--trace-out] [--temperature] [--cache-prompt\|--no-cache-prompt] [--ttft-mode]` | `0` / `1` |
+| `profile` | 管理本机受保护的目标连接配置（`~/.config/infer-bench/profiles.yaml`，权限 `0600`） | `set <name> --target [--api-key\|--api-key-env\|--no-api-key] [--header]` / `list [--json]` / `delete <name>` | `0` / `1` |
+| `probe` | 探测真实 OpenAI 兼容或 `llama-server` 目标（`/v1/models` + 可选 `/health`、`/slots`） | `[--profile] [--target] [--api-key\|--api-key-env] [--timeout] [--header "K: V"] [--json]` | `0` / `1` |
+| `run` | 按 YAML 场景压测目标服务并写出 `BenchmarkReport` JSON（支持真实 JSONL 数据集与逐请求 Trace） | `--scenario [--profile] [--target] --out [--api-key\|--api-key-env] [--engine] [--dataset] [--trace-out] [--temperature] [--cache-prompt\|--no-cache-prompt]` | `0` / `1` |
 | `compare` | 对比基线与候选 JSON 报告并做相对 SLO 回归门禁 | `baseline candidate [--max-ttft-p95-pct] [--max-itl-p95-pct] [--max-throughput-drop-pct] [--max-error-rate]` | `0` / `2` / `1` |
 | `suite` | 按 YAML 矩阵编排多引擎 × 多场景 × 多轮中位数与可选基线门禁，输出 `summary.json` 与 `report.md` | `--config --out-dir [--target] [--api-key]` | `0` / `2` / `1` |
 | `sweep` | 按递增并发阶梯压测，评估绝对 SLO 上限并定位 `max_safe_concurrency` 与 `peak_safe_tok_s` | `--scenario --target --concurrencies --out-dir [--engine] [--engine-bin] [--api-key] [--max-ttft-p95-ms] [--max-itl-p95-ms] [--max-e2e-p95-ms] [--max-error-rate] [--stop-on-violation]` | `0` / `2` / `1` |

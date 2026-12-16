@@ -1,6 +1,7 @@
-"""CLI entrypoint for infer-bench (T03 + V2B).
+"""CLI entrypoint for infer-bench (T03 + V2B + V4 + V5).
 
-Implements the subcommands from SPEC §4 & §7 (``engines`` / ``mock`` / ``run`` / ``compare``).
+Implements the subcommands from SPEC §4, §7, §9 & §10
+(``engines`` / ``mock`` / ``run`` / ``compare`` / ``suite`` / ``sweep``).
 
 Exit-code contract:
 
@@ -49,8 +50,10 @@ from infer_bench.schemas import (
     CompareRules,
     LatencyStats,
     MockConfig,
+    SweepSloRules,
 )
 from infer_bench.suite import load_suite, render_suite_markdown, run_suite
+from infer_bench.sweep import parse_concurrencies, render_sweep_markdown, run_sweep
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
@@ -85,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Load-test an OpenAI-compatible streaming endpoint and gate SLO regressions.",
     )
     subparsers = parser.add_subparsers(
-        dest="command", required=True, metavar="{engines,mock,run,compare,suite}"
+        dest="command", required=True, metavar="{engines,mock,run,compare,suite,sweep}"
     )
 
     engines = subparsers.add_parser(
@@ -195,6 +198,62 @@ def build_parser() -> argparse.ArgumentParser:
         help="base URL override for all cases (defaults to suite YAML target)",
     )
     suite.add_argument("--api-key", default=None, help="bearer token sent to the target")
+
+    sweep = subparsers.add_parser(
+        "sweep",
+        help="run a concurrency ladder sweep and find the SLO capacity knee",
+        description="Run each concurrency step, evaluate absolute SLO limits, and "
+        "write JSON/Markdown capacity reports.",
+    )
+    sweep.add_argument("--scenario", required=True, help="path to the scenario YAML file")
+    sweep.add_argument("--target", required=True, help="base URL of the target server")
+    sweep.add_argument(
+        "--concurrencies",
+        required=True,
+        help="comma-separated positive concurrency steps (for example: 1,2,4,8)",
+    )
+    sweep.add_argument("--out-dir", required=True, help="directory for sweep artifacts")
+    sweep.add_argument(
+        "--engine",
+        choices=RUN_ENGINE_CHOICES,
+        default="python",
+        help="benchmark engine (default: python)",
+    )
+    sweep.add_argument(
+        "--engine-bin",
+        default=None,
+        help="explicit path to a native run engine binary",
+    )
+    sweep.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    sweep.add_argument(
+        "--max-ttft-p95-ms",
+        type=float,
+        default=None,
+        help="absolute TTFT P95 upper bound in milliseconds",
+    )
+    sweep.add_argument(
+        "--max-itl-p95-ms",
+        type=float,
+        default=None,
+        help="absolute ITL P95 upper bound in milliseconds",
+    )
+    sweep.add_argument(
+        "--max-e2e-p95-ms",
+        type=float,
+        default=None,
+        help="absolute E2E P95 upper bound in milliseconds",
+    )
+    sweep.add_argument(
+        "--max-error-rate",
+        type=float,
+        default=0.01,
+        help="absolute error rate upper bound (default: 0.01)",
+    )
+    sweep.add_argument(
+        "--stop-on-violation",
+        action="store_true",
+        help="stop after the first failing step when higher steps remain",
+    )
     return parser
 
 
@@ -208,10 +267,13 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except CLIUsageError as exc:
         effective_argv = sys.argv[1:] if argv is None else argv
+        secret = _extract_api_key(effective_argv)
         if effective_argv and effective_argv[0] == "suite":
-            return _fail(str(exc))
+            return _fail(_redact_api_key(str(exc), secret))
+        if effective_argv and effective_argv[0] == "sweep":
+            return _fail(_redact_api_key(_single_line(str(exc)), secret))
         parser.print_usage(sys.stderr)
-        return _fail(str(exc))
+        return _fail(_redact_api_key(str(exc), secret))
 
     if args.command == "engines":
         return _cmd_engines(args)
@@ -221,6 +283,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "suite":
         return _cmd_suite(args)
+    if args.command == "sweep":
+        return _cmd_sweep(args)
     return _cmd_compare(args)
 
 
@@ -537,6 +601,15 @@ def _single_line(message: str) -> str:
     return " ".join(message.split())
 
 
+def _extract_api_key(argv: list[str]) -> str | None:
+    for index, token in enumerate(argv):
+        if token == "--api-key" and index + 1 < len(argv):
+            return argv[index + 1]
+        if token.startswith("--api-key="):
+            return token.split("=", 1)[1]
+    return None
+
+
 def _cmd_suite(args: argparse.Namespace) -> int:
     try:
         config = load_suite(args.config)
@@ -583,6 +656,58 @@ def _cmd_suite(args: argparse.Namespace) -> int:
     )
     sys.stdout.write(_redact_api_key(output, args.api_key))
     return EXIT_OK if report.passed else EXIT_SLO_REGRESSION
+
+
+# --------------------------------------------------------------------------- sweep
+
+
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    try:
+        concurrencies = parse_concurrencies(args.concurrencies)
+    except (TypeError, ValueError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    rules = SweepSloRules(
+        max_ttft_p95_ms=args.max_ttft_p95_ms,
+        max_itl_p95_ms=args.max_itl_p95_ms,
+        max_e2e_p95_ms=args.max_e2e_p95_ms,
+        max_error_rate=args.max_error_rate,
+    )
+    try:
+        report = run_sweep(
+            args.scenario,
+            target_url=args.target,
+            concurrencies=concurrencies,
+            out_dir=args.out_dir,
+            engine=args.engine,
+            engine_bin=args.engine_bin,
+            api_key=args.api_key,
+            rules=rules,
+            stop_on_violation=args.stop_on_violation,
+        )
+    except KeyboardInterrupt:
+        return _fail("benchmark sweep interrupted before artifacts were written")
+    except (
+        EngineUnavailableError,
+        EngineExecutionError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        yaml.YAMLError,
+    ) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    out_dir = Path(args.out_dir)
+    rendered = render_sweep_markdown(report)
+    output = (
+        rendered.rstrip("\n")
+        + f"\nsummary written to: {out_dir / 'summary.json'}"
+        + f"\nreport written to: {out_dir / 'report.md'}\n"
+    )
+    sys.stdout.write(_redact_api_key(output, args.api_key))
+    return EXIT_OK if report.max_safe_concurrency is not None else EXIT_SLO_REGRESSION
 
 
 if __name__ == "__main__":

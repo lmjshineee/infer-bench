@@ -145,3 +145,32 @@ infer-bench suite --config <suite.yaml> --out-dir <dir> [--target <base_url>] [-
 
 ### 9.5 v4 锁定契约
 `src/infer_bench/schemas.py`（`SuiteCaseConfig` / `SuiteConfig` / `SuiteCaseResult` / `SuiteReport`）与 `tests/acceptance/test_v4_acceptance.py`。
+
+## 10. v5 路线：并发阶梯扫频与 SLO 饱和拐点寻优（`infer-bench sweep`）
+
+### 10.1 v5 目标
+提供 `infer-bench sweep` 子命令，对同一场景按递增并发阶梯自动压测并校验绝对 SLO 上限，自动找出满足 SLO 的最大安全并发（`max_safe_concurrency`）与峰值安全吞吐（`peak_safe_tok_s`），输出 `summary.json` 与 `report.md`。
+
+### 10.2 CLI 契约
+```text
+infer-bench sweep --scenario <path.yaml> --target <base_url> --concurrencies <c1,c2,...> --out-dir <dir> [--engine python|rust|cpp|auto] [--engine-bin <path>] [--api-key <key>] [--max-ttft-p95-ms <ms>] [--max-itl-p95-ms <ms>] [--max-e2e-p95-ms <ms>] [--max-error-rate <ratio>] [--stop-on-violation]
+```
+
+退出码硬约定：
+- `0`：扫频完成且至少存在一个并发阶梯满足全部 SLO 约束（`max_safe_concurrency is not None`）。
+- `2`：没有任何并发阶梯满足 SLO（`max_safe_concurrency is None`，含所有阶梯均超限或执行失败；仍须写出 `summary.json` 与 `report.md`）。
+- `1`：参数错误、场景缺失/非法、`--concurrencies` 非法（空/非正整数/重复）、SLO 阈值为负或非有限数、所选引擎不可用或输出目录不可写（单行错误输出到 stderr，绝不输出 traceback）。
+
+### 10.3 扫频执行与 SLO 判定契约
+- `--concurrencies` 解析为严格正整数列表，必须非空、无重复，并按升序执行（如 `8,2,4` 排序为 `[2, 4, 8]`；若含 `0`、负数、非整数或重复值则抛出 `ValueError`）。
+- 每个并发阶梯 `c` 必须完整保留原始场景 YAML 的全部字段（含 v3 的 `warmup_requests`、`include_usage`、`extra_headers` 等），仅将 `max_concurrency` 覆写为 `c`（严禁篡改用户原 YAML 文件），并将原始报告写入 `<out_dir>/steps/c<c>.json`。
+- 绝对 SLO 判定（所有非 `None` 阈值均为包含上限 `<=`）：
+  - `error_rate <= rules.max_error_rate`（默认 `0.01`）。
+  - 若设置了 `max_ttft_p95_ms` / `max_itl_p95_ms` / `max_e2e_p95_ms`：对应分位数须 `<=` 阈值；若报告该延迟桶为 `None`（如全失败），必须 fail-closed 判为违背 SLO。
+  - 若某并发阶梯引擎执行失败（如 `EngineExecutionError`），记录脱敏错误（`api_key` 替换为 `***`）到该步 `failures`、`passed=False`、`report=None`。
+- `--stop-on-violation`：启用后一旦某阶梯 `passed=False`，立即停止后续更高并发阶梯，并置 `stopped_early=True`（若最后一个阶梯失败则仍可设 `stopped_early=False` 或仅在跳过剩余阶梯时为 `True`：准确定义为**实际跳过了至少 1 个后续阶梯时 `stopped_early=True`**）。
+- 容量汇总：`max_safe_concurrency` 取所有 `passed=True` 阶梯中的最大 `concurrency`（无则 `None`）；`peak_safe_tok_s` 取所有 `passed=True` 阶梯中 `report.output_tokens_per_sec` 的最大值（无则 `0.0`）。
+- 产物要求：写出 `<out_dir>/summary.json`（`SweepReport.to_dict()`）与 `<out_dir>/report.md`（含容量结论、阶梯明细表与失败原因）；`api_key` 严禁泄露到 stdout、stderr、`summary.json` 或 `report.md`。
+
+### 10.4 v5 锁定契约
+`src/infer_bench/schemas.py`（`SweepSloRules` / `SweepStepResult` / `SweepReport`）与 `tests/acceptance/test_v5_acceptance.py`。

@@ -58,3 +58,11 @@
 | Codex CLI | `feat/v4-codex` | ~14.0 min | 665 行 | 52 条（250 全绿） | **9.5（冠军）** | `done`（已 `--no-ff` 合入 `main`） |
 | Claude Code | `feat/v4-claude` | ~9.0 min | 551 行 | 51 条（249 全绿） | 9.2 | 未合入（已清理） |
 | `pi` | `feat/v4-pi` | ~6.5 min | 521 行 | 17 条（215 全绿） | 9.0 | 未合入（已清理） |
+
+## v5 · `v4.1-flash-fast` × 三 Harness 同题盲赛（`infer-bench sweep`）
+
+| 选手 Harness | 分支名 | 任务单 | 模型 | 状态 |
+|---|---|---|---|---|
+| `pi` | `feat/v5-pi` | [V5-sweep-showdown.md](V5-sweep-showdown.md) | `opencode-go/deepseek-v4.1-flash-fast` | `running` |
+| Claude Code | `feat/v5-claude` | [V5-sweep-showdown.md](V5-sweep-showdown.md) | `opencode-go/deepseek-v4.1-flash-fast[1m]` | `running` |
+| Codex CLI | `feat/v5-codex` | [V5-sweep-showdown.md](V5-sweep-showdown.md) | `opencode-go/deepseek-v4.1-flash-fast` | `running` |

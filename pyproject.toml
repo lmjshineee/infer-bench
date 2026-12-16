@@ -41,6 +41,7 @@ markers = [
     "v3_cpp: V3B C++20 engine real-target features acceptance",
     "v3_chaos: V3C Codex chaos red-team arena acceptance",
     "v4_suite: V4 matrix suite and Markdown/JSON report acceptance",
+    "v5_sweep: V5 concurrency ladder sweep and SLO capacity finder acceptance",
 ]
 
 [tool.ruff]

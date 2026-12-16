@@ -306,3 +306,110 @@ class SuiteReport:
             passed=passed,
             results=[SuiteCaseResult.from_dict(item) for item in results_raw],
         )
+
+
+@dataclass(slots=True)
+class SweepSloRules:
+    max_ttft_p95_ms: float | None = None
+    max_itl_p95_ms: float | None = None
+    max_e2e_p95_ms: float | None = None
+    max_error_rate: float = 0.01
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SweepSloRules:
+        def _opt_float(key: str) -> float | None:
+            raw = data.get(key)
+            return None if raw is None else float(raw)
+
+        return cls(
+            max_ttft_p95_ms=_opt_float("max_ttft_p95_ms"),
+            max_itl_p95_ms=_opt_float("max_itl_p95_ms"),
+            max_e2e_p95_ms=_opt_float("max_e2e_p95_ms"),
+            max_error_rate=float(data.get("max_error_rate", 0.01)),
+        )
+
+
+@dataclass(slots=True)
+class SweepStepResult:
+    concurrency: int
+    passed: bool
+    report: BenchmarkReport | None = None
+    failures: list[str] = field(default_factory=list)
+    report_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "concurrency": self.concurrency,
+            "passed": self.passed,
+            "report": self.report.to_dict() if self.report is not None else None,
+            "failures": list(self.failures),
+            "report_path": self.report_path,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SweepStepResult:
+        passed = data["passed"]
+        if not isinstance(passed, bool):
+            raise ValueError(f"SweepStepResult.passed must be a bool, got {passed!r}")
+        report_raw = data.get("report")
+        report_path_raw = data.get("report_path")
+        return cls(
+            concurrency=int(data["concurrency"]),
+            passed=passed,
+            report=BenchmarkReport.from_dict(report_raw) if report_raw is not None else None,
+            failures=[str(item) for item in list(data.get("failures", []))],
+            report_path=str(report_path_raw) if report_path_raw is not None else None,
+        )
+
+
+@dataclass(slots=True)
+class SweepReport:
+    scenario: str
+    engine: str
+    target_url: str
+    concurrencies: list[int]
+    rules: SweepSloRules
+    stopped_early: bool
+    max_safe_concurrency: int | None
+    peak_safe_tok_s: float
+    steps: list[SweepStepResult] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scenario": self.scenario,
+            "engine": self.engine,
+            "target_url": self.target_url,
+            "concurrencies": list(self.concurrencies),
+            "rules": self.rules.to_dict(),
+            "stopped_early": self.stopped_early,
+            "max_safe_concurrency": self.max_safe_concurrency,
+            "peak_safe_tok_s": self.peak_safe_tok_s,
+            "steps": [step.to_dict() for step in self.steps],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SweepReport:
+        stopped_early = data["stopped_early"]
+        if not isinstance(stopped_early, bool):
+            raise ValueError(f"SweepReport.stopped_early must be a bool, got {stopped_early!r}")
+        concurrencies_raw = data["concurrencies"]
+        if not isinstance(concurrencies_raw, list):
+            raise ValueError("SweepReport.concurrencies must be a list")
+        steps_raw = data.get("steps", [])
+        if not isinstance(steps_raw, list):
+            raise ValueError("SweepReport.steps must be a list")
+        max_safe_raw = data.get("max_safe_concurrency")
+        return cls(
+            scenario=str(data["scenario"]),
+            engine=str(data["engine"]),
+            target_url=str(data["target_url"]),
+            concurrencies=[int(item) for item in concurrencies_raw],
+            rules=SweepSloRules.from_dict(dict(data["rules"])),
+            stopped_early=stopped_early,
+            max_safe_concurrency=None if max_safe_raw is None else int(max_safe_raw),
+            peak_safe_tok_s=float(data["peak_safe_tok_s"]),
+            steps=[SweepStepResult.from_dict(item) for item in steps_raw],
+        )

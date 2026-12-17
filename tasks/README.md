@@ -94,8 +94,8 @@
 
 > 前置已完成：`/Users/yunni/Projects/llm_server/src/cli/replay.ts` 支持 `engine.cost` 候选覆写与 `+override` 诚实标注（`pnpm check` 18/18 文件、116/116 测试全绿），以及 `SPEC.md` §13、`schemas.py`、`sim_bridge.py`、`tests/acceptance/test_v8_acceptance.py` 锁定契约。
 
-| 任务单 | 负责 Agent（标准非 `fast` 模型） | 分支名建议 | 专属交付 | 状态 |
-|---|---|---|---|---|
-| [V8A-claude-ladder-runner.md](V8A-claude-ladder-runner.md) | Claude Code | `feat/v8a-claude-ladder-runner` | `ladder_runner.py` 一键并发阶梯 Trace 采集与前缀缓存 A/B 对照 | `ready` |
-| [V8B-codex-calibrator.md](V8B-codex-calibrator.md) | Codex CLI | `feat/v8b-codex-calibrator` | `calibrator.py` 留出隔离 Cost Model 拟合器与 `v8_calibration_audit.py` | `ready` |
-| [V8C-pi-calibration-dashboard.md](V8C-pi-calibration-dashboard.md) | `pi` | `feat/v8c-pi-calibration-dashboard` | `calibration_dashboard.py` Before/After 三曲线离线 HTML/SVG 战报 | `ready` |
+| 任务单 | 负责 Agent（标准非 `fast` 模型） | 分支名 | 专属交付 | 评分 / 细化验证 | 状态 |
+|---|---|---|---|---|---:|---|
+| [V8A-claude-ladder-runner.md](V8A-claude-ladder-runner.md) | Claude Code | `feat/v8a-claude-ladder-runner` | `ladder_runner.py` 一键并发阶梯 Trace 采集与前缀缓存 A/B 对照 | 10/10（7 单测 + 3 验收） | `done`（已合入 `main` + 挂接 `parity-ladder`） |
+| [V8B-codex-calibrator.md](V8B-codex-calibrator.md) | Codex CLI | `feat/v8b-codex-calibrator` | `calibrator.py` 留出隔离 Cost Model 拟合器与 `v8_calibration_audit.py` | 4/4 审计 + 10 单测 + 3 验收 | `done`（已合入 `main` + 挂接 `calibrate`） |
+| [V8C-pi-calibration-dashboard.md](V8C-pi-calibration-dashboard.md) | `pi` | `feat/v8c-pi-calibration-dashboard` | `calibration_dashboard.py` Before/After 三曲线离线 HTML/SVG 战报 | 9 单测 + 1 验收 | `done`（已合入 `main` + `report` 自动路由） |

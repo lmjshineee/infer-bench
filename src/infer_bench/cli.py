@@ -31,6 +31,14 @@ from typing import NoReturn
 
 import yaml
 
+from infer_bench.calibration_dashboard import detect_calibration_report, write_calibration_html
+from infer_bench.calibrator import (
+    DEFAULT_OBJECTIVE_METRICS,
+    DEFAULT_TUNABLE_PARAMS,
+    calibrate_cost_model,
+    render_calibration_markdown,
+    write_calibration_artifacts,
+)
 from infer_bench.ci_gate import export_ci_gate, render_github_summary
 from infer_bench.compare import (
     ERROR_RATE_KEY,
@@ -51,6 +59,7 @@ from infer_bench.engines import (
     run_with_engine,
     serve_mock_subprocess,
 )
+from infer_bench.ladder_runner import load_ladder_traces
 from infer_bench.mock_server import MockSSEServer
 from infer_bench.parity_dashboard import detect_parity_report, write_parity_html
 from infer_bench.profiles import (
@@ -541,6 +550,122 @@ def build_parser() -> argparse.ArgumentParser:
     parity.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
     parity.add_argument("--max-throughput-err-pct", type=float, default=None)
 
+    parity_ladder = subparsers.add_parser(
+        "parity-ladder",
+        help="replay a ladder manifest through llm_server and generate a parity report",
+        description="Load a ladder manifest, replay every step through llm_server, and "
+        "write parity JSON/Markdown artifacts.",
+    )
+    parity_ladder.add_argument("--manifest", required=True, help="path to ladder manifest.json")
+    parity_ladder.add_argument(
+        "--llm-server-dir",
+        required=True,
+        help="path to the local llm_server repository containing src/cli/replay.ts",
+    )
+    parity_ladder.add_argument(
+        "--out-dir", required=True, help="directory for parity.json and parity.md"
+    )
+    parity_ladder.add_argument(
+        "--profile",
+        default="measured-m5-q4-0.5b",
+        help="llm_server cost profile id (default: measured-m5-q4-0.5b)",
+    )
+    parity_ladder.add_argument(
+        "--max-batch", type=int, default=8, help="llm_server engine.maxBatchSize (default: 8)"
+    )
+    parity_ladder.add_argument(
+        "--prefill-chunk",
+        type=int,
+        default=512,
+        help="llm_server engine.prefillChunkSize (default: 512)",
+    )
+    parity_ladder.add_argument(
+        "--max-batched-tokens",
+        type=int,
+        default=4096,
+        help="llm_server engine.maxNumBatchedTokens (default: 4096)",
+    )
+    parity_ladder.add_argument(
+        "--kv-blocks",
+        type=int,
+        default=2048,
+        help="llm_server engine.kv.totalBlocks (default: 2048)",
+    )
+    parity_ladder.add_argument(
+        "--block-size",
+        type=int,
+        default=16,
+        help="llm_server engine.kv.blockSize (default: 16)",
+    )
+    parity_ladder.add_argument(
+        "--default-prefix-tokens",
+        type=int,
+        default=None,
+        help="fallback prefix token count for requests with prefix_group='shared'",
+    )
+    parity_ladder.add_argument("--title", default=None)
+    parity_ladder.add_argument("--html-out", default=None)
+    parity_ladder.add_argument("--api-key", default=None)
+    parity_ladder.add_argument("--max-makespan-err-pct", type=float, default=None)
+    parity_ladder.add_argument("--max-ttft-p50-err-pct", type=float, default=None)
+    parity_ladder.add_argument("--max-ttft-p95-err-pct", type=float, default=None)
+    parity_ladder.add_argument("--max-tpot-p50-err-pct", type=float, default=None)
+    parity_ladder.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
+    parity_ladder.add_argument("--max-throughput-err-pct", type=float, default=None)
+
+    calibrate = subparsers.add_parser(
+        "calibrate",
+        help="fit llm_server cost model parameters from measured ladder traces with holdout",
+        description="Calibrate llm_server cost model overrides on fit concurrencies and "
+        "verify holdout concurrencies.",
+    )
+    calibrate.add_argument("--manifest", required=True, help="path to ladder manifest.json")
+    calibrate.add_argument(
+        "--llm-server-dir",
+        required=True,
+        help="path to the local llm_server repository containing src/cli/replay.ts",
+    )
+    calibrate.add_argument(
+        "--out-dir",
+        required=True,
+        help="directory for calibration.json and calibration.md",
+    )
+    calibrate.add_argument("--base-profile", default="measured-m5-q4-0.5b")
+    calibrate.add_argument(
+        "--base-cost",
+        default=None,
+        help="path to a JSON file containing base cost model parameters",
+    )
+    calibrate.add_argument(
+        "--base-cost-json",
+        default=None,
+        help="inline JSON object of base cost model parameters",
+    )
+    calibrate.add_argument("--calibrated-profile-id", default="calibrated-v8")
+    calibrate.add_argument(
+        "--holdout",
+        default=None,
+        help="comma-separated holdout concurrencies (default: automatic split)",
+    )
+    calibrate.add_argument("--tunable-param", action="append", default=None)
+    calibrate.add_argument("--objective-metric", action="append", default=None)
+    calibrate.add_argument("--max-evaluations", type=int, default=40)
+    calibrate.add_argument("--max-batch", type=int, default=8)
+    calibrate.add_argument("--prefill-chunk", type=int, default=512)
+    calibrate.add_argument("--max-batched-tokens", type=int, default=4096)
+    calibrate.add_argument("--kv-blocks", type=int, default=2048)
+    calibrate.add_argument("--block-size", type=int, default=16)
+    calibrate.add_argument("--title", default=None)
+    calibrate.add_argument("--html-out", default=None)
+    calibrate.add_argument("--api-key", default=None)
+    calibrate.add_argument("--max-makespan-err-pct", type=float, default=None)
+    calibrate.add_argument("--max-ttft-p50-err-pct", type=float, default=None)
+    calibrate.add_argument("--max-ttft-p95-err-pct", type=float, default=None)
+    calibrate.add_argument("--max-tpot-p50-err-pct", type=float, default=None)
+    calibrate.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
+    calibrate.add_argument("--max-throughput-err-pct", type=float, default=None)
+
+
     report = subparsers.add_parser(
         "report",
         help="render an offline HTML/SVG dashboard from run, suite, sweep, or parity JSON",
@@ -614,6 +739,8 @@ def main(argv: list[str] | None = None) -> int:
             "ci-gate",
             "probe",
             "parity",
+            "parity-ladder",
+            "calibrate",
             "profile",
         ):
             return _fail(_redact_api_key(_single_line(str(exc)), secret))
@@ -636,6 +763,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_sweep(args)
     if args.command == "parity":
         return _cmd_parity(args)
+    if args.command == "parity-ladder":
+        return _cmd_parity_ladder(args)
+    if args.command == "calibrate":
+        return _cmd_calibrate(args)
     if args.command == "report":
         return _cmd_report(args)
     if args.command == "ci-gate":
@@ -1505,13 +1636,163 @@ def _cmd_parity(args: argparse.Namespace) -> int:
     return EXIT_OK if report.passed else EXIT_SLO_REGRESSION
 
 
+def _parity_rules_from_args(args: argparse.Namespace) -> ParityRules:
+    return ParityRules(
+        max_makespan_err_pct=args.max_makespan_err_pct,
+        max_ttft_p50_err_pct=args.max_ttft_p50_err_pct,
+        max_ttft_p95_err_pct=args.max_ttft_p95_err_pct,
+        max_tpot_p50_err_pct=args.max_tpot_p50_err_pct,
+        max_e2e_p95_err_pct=args.max_e2e_p95_err_pct,
+        max_throughput_err_pct=args.max_throughput_err_pct,
+    )
+
+
+def _cmd_parity_ladder(args: argparse.Namespace) -> int:
+    rules = _parity_rules_from_args(args)
+    try:
+        traces = load_ladder_traces(args.manifest)
+        step_sim_runs = {}
+        for concurrency, trace in sorted(traces.items()):
+            sim_requests = trace_to_sim_requests(
+                trace, default_prefix_tokens=args.default_prefix_tokens
+            )
+            step_sim_runs[concurrency] = run_llm_server_replay(
+                sim_requests,
+                llm_server_dir=args.llm_server_dir,
+                profile=args.profile,
+                max_batch_size=args.max_batch,
+                prefill_chunk_size=args.prefill_chunk,
+                max_num_batched_tokens=args.max_batched_tokens,
+                kv_blocks=args.kv_blocks,
+                block_size=args.block_size,
+            )
+        report = build_ladder_parity_report(
+            traces, step_sim_runs, title=args.title, rules=rules
+        )
+        json_path, md_path = write_parity_artifacts(report, args.out_dir, api_key=args.api_key)
+        html_written: Path | None = None
+        if args.html_out is not None:
+            html_written = write_parity_html(
+                json_path,
+                args.html_out,
+                title=args.title,
+                api_key=args.api_key,
+            )
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    rendered = render_parity_markdown(report, api_key=args.api_key)
+    footer = (
+        f"\nparity json written to: {json_path}"
+        f"\nparity markdown written to: {md_path}\n"
+    )
+    if html_written is not None:
+        footer += f"parity dashboard written to: {html_written}\n"
+    sys.stdout.write(_redact_api_key(rendered.rstrip("\n") + footer, args.api_key))
+    return EXIT_OK if report.passed else EXIT_SLO_REGRESSION
+
+
+def _parse_base_cost_args(args: argparse.Namespace) -> dict[str, float]:
+    if (args.base_cost is None) == (args.base_cost_json is None):
+        raise ValueError(
+            "specify exactly one of --base-cost <file.json> or --base-cost-json <json>"
+        )
+    raw = (
+        Path(args.base_cost).read_text(encoding="utf-8")
+        if args.base_cost is not None
+        else args.base_cost_json
+    )
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid base cost JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("base cost must be a JSON object")
+    return parsed
+
+
+def _parse_holdout_arg(raw: str | None) -> list[int] | None:
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ValueError("--holdout must not be empty")
+    values: list[int] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not token.isascii() or not token.isdigit():
+            raise ValueError(f"invalid holdout concurrency value: {part!r}")
+        value = int(token)
+        if value <= 0:
+            raise ValueError(f"holdout concurrency must be positive, got {value}")
+        values.append(value)
+    return values
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    rules = _parity_rules_from_args(args)
+    try:
+        base_cost = _parse_base_cost_args(args)
+        holdout = _parse_holdout_arg(args.holdout)
+        traces = load_ladder_traces(args.manifest)
+        report = calibrate_cost_model(
+            traces,
+            llm_server_dir=args.llm_server_dir,
+            base_profile=args.base_profile,
+            base_cost=base_cost,
+            calibrated_profile_id=args.calibrated_profile_id,
+            holdout_concurrencies=holdout,
+            tunable_params=args.tunable_param or DEFAULT_TUNABLE_PARAMS,
+            objective_metrics=args.objective_metric or DEFAULT_OBJECTIVE_METRICS,
+            max_evaluations=args.max_evaluations,
+            max_batch_size=args.max_batch,
+            prefill_chunk_size=args.prefill_chunk,
+            max_num_batched_tokens=args.max_batched_tokens,
+            kv_blocks=args.kv_blocks,
+            block_size=args.block_size,
+            rules=rules,
+            title=args.title,
+        )
+        json_path, md_path = write_calibration_artifacts(
+            report, args.out_dir, api_key=args.api_key
+        )
+        html_written: Path | None = None
+        if args.html_out is not None:
+            html_written = write_calibration_html(
+                json_path,
+                args.html_out,
+                title=args.title,
+                api_key=args.api_key,
+            )
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), args.api_key))
+
+    rendered = render_calibration_markdown(report, api_key=args.api_key)
+    footer = (
+        f"\ncalibration json written to: {json_path}"
+        f"\ncalibration markdown written to: {md_path}\n"
+    )
+    if html_written is not None:
+        footer += f"calibration dashboard written to: {html_written}\n"
+    sys.stdout.write(_redact_api_key(rendered.rstrip("\n") + footer, args.api_key))
+    return EXIT_OK if report.passed else EXIT_SLO_REGRESSION
+
+
 # --------------------------------------------------------------------------- report / ci-gate
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
     try:
         raw_payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
-        if isinstance(raw_payload, dict) and detect_parity_report(raw_payload):
+        if isinstance(raw_payload, dict) and detect_calibration_report(raw_payload):
+            if args.trace is not None:
+                raise ValueError("--trace is only supported when --input is a parity report")
+            written = write_calibration_html(
+                args.input,
+                args.out,
+                title=args.title,
+                api_key=args.api_key,
+            )
+        elif isinstance(raw_payload, dict) and detect_parity_report(raw_payload):
             written = write_parity_html(
                 args.input,
                 args.out,

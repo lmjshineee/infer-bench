@@ -133,7 +133,9 @@ uv run infer-bench ci-gate \
 | `suite` | 按 YAML 矩阵编排多引擎 × 多场景 × 多轮中位数与可选基线门禁，输出 `summary.json` 与 `report.md` | `--config --out-dir [--target] [--api-key]` | `0` / `2` / `1` |
 | `sweep` | 按递增并发阶梯压测，评估绝对 SLO 上限并定位 `max_safe_concurrency` 与 `peak_safe_tok_s` | `--scenario --target --concurrencies --out-dir [--engine] [--engine-bin] [--api-key] [--max-ttft-p95-ms] [--max-itl-p95-ms] [--max-e2e-p95-ms] [--max-error-rate] [--stop-on-violation]` | `0` / `2` / `1` |
 | `parity` | 将真实压测 Trace 喂给 `llm_server` 无头模拟器回放，生成 Real vs Sim 对账报告与可选 HTML 战报 | `(--trace \| --step c=trace.json...) --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
-| `report` | 将 `run` / `suite` / `sweep` / `parity` JSON 渲染为零外链单文件 HTML5 + 内联 SVG 战报 | `--input --out [--trace] [--title] [--api-key]` | `0` / `1` |
+| `parity-ladder` | 直接读取 V8 阶梯 `manifest.json`，一键完成全档回放、Real vs Sim 对账与可选 HTML 战报 | `--manifest --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
+| `calibrate` | 基于实测阶梯 `manifest.json` 进行留出隔离 Cost Model 校准，产出 `calibration.json`/`calibration.md`/TS Profile 片段与可选 HTML 战报 | `--manifest --llm-server-dir --out-dir (--base-cost \| --base-cost-json) [--base-profile] [--holdout] [--max-evaluations] [--html-out] [--api-key]` | `0` / `2` / `1` |
+| `report` | 将 `run` / `suite` / `sweep` / `parity` / `calibration` JSON 渲染为零外链单文件 HTML5 + 内联 SVG 战报 | `--input --out [--trace] [--title] [--api-key]` | `0` / `1` |
 | `ci-gate` | 解析 `compare` / `suite` / `sweep` / `parity` JSON，导出 JUnit XML 与 GitHub Actions Markdown 摘要 | `--input [--junit-out] [--markdown-out] [--api-key] [--json]` | `0` / `2` / `1` |
 
 ### 内置压测与红队脚本
@@ -144,6 +146,7 @@ uv run infer-bench ci-gate \
 | `scripts/v3_chaos_arena.py` | 跨引擎混沌对抗测试（UTF-8 拆包粘包、429/503 风暴、中途断流/畸形帧、预热与自定义头） | `uv run python scripts/v3_chaos_arena.py --engines python,rust,cpp` |
 | `scripts/v6_e2e_redteam.py` | 端到端安全与契约红队审计（密钥防泄漏、恶意配置拦截、sweep 拐点契约、CI 门禁回环） | `uv run python scripts/v6_e2e_redteam.py` |
 | `scripts/v7_sim_parity_audit.py` | V7 Real-vs-Sim 联调契约红队审计（缺失 token fail-closed、`simulated` 标签强校验、数学与脱敏不变量） | `uv run python scripts/v7_sim_parity_audit.py` |
+| `scripts/v8_calibration_audit.py` | V8 Cost Model 校准留出隔离与脱敏红队审计（非法边界 fail-closed、零 Holdout 泄露、单调拟合不变量、密钥脱敏） | `uv run python scripts/v8_calibration_audit.py` |
 
 ## 对接真实推理服务
 
@@ -196,7 +199,7 @@ uv run infer-bench sweep \
 
 ## 文档导航
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构图、目录与模块职责、核心设计机制（多引擎发现、SSE 字节流解析与错误隔离、`dataset.py`、`real_target`/`parity`/`profiles`）与 v0 → v7 演进速览。
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构图、目录与模块职责、核心设计机制（多引擎发现、SSE 字节流解析与错误隔离、`dataset.py`、`real_target`/`parity`/`profiles`、V8 闭环校准）与 v0 → v8 演进速览。
 - [SPEC.md](SPEC.md)：各版本锁定需求规格、CLI 契约、数据结构与 Non-goals。
 - [AGENTS.md](AGENTS.md)：多 Agent 协作角色分工与 6 条不可违背铁律。
 - [tasks/README.md](tasks/README.md)：历史任务看板、盲赛成绩单与并行交付记录。

@@ -315,3 +315,8 @@ infer-bench sweep --scenario <path.yaml> --target <base_url> --concurrencies <c1
 
 ### 13.6 v8 锁定契约
 `src/infer_bench/schemas.py`（`LadderStepEntry` / `LadderManifest` / `PrefixCacheComparison` / `CalibrationParamChange` / `CalibrationMetricScore` / `CalibrationReport`）与 `tests/acceptance/test_v8_acceptance.py`。
+
+### 13.7 v8 总装 CLI 契约
+- `infer-bench parity-ladder --manifest <manifest.json> --llm-server-dir <dir> --out-dir <dir> [--profile] [--max-batch] [--prefill-chunk] [--max-batched-tokens] [--kv-blocks] [--block-size] [--default-prefix-tokens] [--title] [--html-out] [--api-key] [--max-*-err-pct]`：经 `load_ladder_traces` 读取全部阶梯 Trace、逐档回放并构建 `ParityReport`，写出 `parity.json`/`parity.md` 与可选 `parity.html`；退出码 `0`（PASS）/ `2`（FAIL）/ `1`（参数或运行时错误，单行 stderr）。
+- `infer-bench calibrate --manifest <manifest.json> --llm-server-dir <dir> --out-dir <dir> (--base-cost <file.json> | --base-cost-json <json>) [--base-profile] [--calibrated-profile-id] [--holdout c1,c2] [--tunable-param ...] [--objective-metric ...] [--max-evaluations] [--max-batch] [--prefill-chunk] [--max-batched-tokens] [--kv-blocks] [--block-size] [--title] [--html-out] [--api-key] [--max-*-err-pct]`：调用 `calibrate_cost_model` 写出 `calibration.json`/`calibration.md` 与可选 `calibration.html`；`--base-cost` 与 `--base-cost-json` 必须二选一；退出码 `0` / `2` / `1`。
+- `infer-bench report` 自动识别 `CalibrationReport`（`detect_calibration_report`）并路由至 `write_calibration_html`；传入 `--trace` 搭配校准 JSON 必须 fail-closed 报错（退出码 `1`）。

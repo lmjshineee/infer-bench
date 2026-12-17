@@ -99,8 +99,8 @@ flowchart LR
 
 | 模块 | 职责 |
 |---|---|
-| `cli.py` | 统一 CLI 入口，解析全部 11 个子命令（`engines`/`mock`/`profile`/`probe`/`run`/`compare`/`suite`/`sweep`/`parity`/`report`/`ci-gate`），强制执行退出码契约（`0`/`2`/`1`）、单行 stderr 报错与 `api_key` 脱敏 |
-| `schemas.py` | 唯一共享数据契约（锁定文件）：`MockConfig`、`ScenarioConfig`、`RequestRecord`、`LatencyStats`、`BenchmarkReport`、`CompareRules`/`CompareResult`、`EngineInfo`、`Suite*`、`Sweep*`、`Dataset*`、`ReasoningSplit`、`CiGateSummary`，以及 V7 的 `TargetInfo`、`TraceProvenance`、`RequestTraceRecord`、`BenchmarkTrace`、`ParityMetricDelta`、`SimSummarySnapshot`、`ParityRules`、`ParityStepComparison`、`ParityReport` |
+| `cli.py` | 统一 CLI 入口，解析全部 13 个子命令（`engines`/`mock`/`profile`/`probe`/`run`/`compare`/`suite`/`sweep`/`parity`/`parity-ladder`/`calibrate`/`report`/`ci-gate`），强制执行退出码契约（`0`/`2`/`1`）、单行 stderr 报错与 `api_key` 脱敏 |
+| `schemas.py` | 唯一共享数据契约（锁定文件）：`MockConfig`、`ScenarioConfig`、`RequestRecord`、`LatencyStats`、`BenchmarkReport`、`CompareRules`/`CompareResult`、`EngineInfo`、`Suite*`、`Sweep*`、`Dataset*`、`ReasoningSplit`、`CiGateSummary`，V7 的 `TargetInfo`、`TraceProvenance`、`RequestTraceRecord`、`BenchmarkTrace`、`ParityMetricDelta`、`SimSummarySnapshot`、`ParityRules`、`ParityStepComparison`、`ParityReport`，以及 V8 的 `LadderStepEntry`、`LadderManifest`、`PrefixCacheComparison`、`CalibrationParamChange`、`CalibrationMetricScore`、`CalibrationReport` |
 | `profiles.py` | 管理本机受保护的目标连接配置（`~/.config/infer-bench/profiles.yaml`，权限 `0600`），支持 `--profile` 与 `--api-key-env` 密钥环境变量解析及错误脱敏 |
 | `scenario.py` | 严格校验场景 YAML（拒绝未知键、拒绝把 `bool` 当整数、校验 `extra_headers` 无 CR/LF），确定性生成正式与预热提示词（含共享前缀比例控制） |
 | `mock_server.py` | 基于 `aiohttp` 的确定性本地 Mock SSE Server，支持 TTFT/ITL 模拟、前缀缓存命中加速、`fail_rate` HTTP 故障注入与 `disconnect_after_tokens` 中途断流 |
@@ -111,9 +111,12 @@ flowchart LR
 | `engines.py` | 多引擎发现（`discover_engine`/`discover_engines`）、fail-closed 解析（`resolve_engine`）、外部二进制子进程调度（`run_with_engine`/`serve_mock_subprocess`）与输出结构校验 |
 | `suite.py` | 解析并校验 `suite.yaml`（相对路径以配置文件目录为基准），编排多引擎 × 多场景 × 多轮执行，丢弃 `warmup_rounds` 后算字段级中位数并输出 `summary.json` / `report.md` |
 | `sweep.py` | 解析并升序校验 `--concurrencies`，为每个阶梯无副作用覆写 `max_concurrency` 执行压测，按绝对 SLO 阈值定位 `max_safe_concurrency` 与 `peak_safe_tok_s`（支持 `--stop-on-violation`） |
-| `sim_bridge.py` | `llm_server` 无头回放桥：将实测 `BenchmarkTrace`（fail-closed 校验正整数 token 数）映射为 `RequestSpec` 驱动模拟回放，计算单次与并发阶梯 Real vs Sim `ParityReport` 并写出 `parity.json` / `parity.md` |
+| `sim_bridge.py` | `llm_server` 无头回放桥：将实测 `BenchmarkTrace`（fail-closed 校验正整数 token 数）映射为 `RequestSpec` 驱动模拟回放，支持 `cost_overrides` 覆写并保持 `simulated=true` 与 `+override` 诚实标注，计算单次与并发阶梯 Real vs Sim `ParityReport` 并写出 `parity.json` / `parity.md` |
+| `ladder_runner.py` | V8A 一键并发阶梯采集与前缀缓存 A/B 对照：`parse_ladder_concurrencies`、`LadderManifest` 读写与 `load_ladder_traces`、`run_concurrency_ladder`、`run_prefix_cache_ab`，全程脱敏 `api_key` |
+| `calibrator.py` | V8B 留出隔离 Cost Model 校准器：`split_fit_holdout_concurrencies`、`score_parity_report`、`calibrate_cost_model`（阶段 2 只评估 Fit 集、阶段 3 冻结后才评估 Holdout）、`render_ts_cost_profile_snippet`、`render_calibration_markdown`、`write_calibration_artifacts` |
 | `dashboard.py` | 自动识别 `run`/`suite`/`sweep` JSON，生成零外部网络依赖的单文件 HTML5 + 内联 SVG 战报，对全部外部文本执行 XSS HTML 转义与密钥脱敏 |
 | `parity_dashboard.py` | 渲染 Real vs Sim（`single` / `ladder`）零外链单文件 HTML5 + 内联 SVG 战报，强制区分 `MEASURED` 与 `SIMULATED` 徽章并可选叠加 `BenchmarkTrace` 思维链与缓存命中统计 |
+| `calibration_dashboard.py` | V8C 校准前后离线 HTML/SVG 战报：`detect_calibration_report`、`load_calibration_report`、`render_calibration_html`、`write_calibration_html`，展示 `MEASURED`/`SIMULATED`/`Before`/`After`/`Fit`/`Holdout` 三曲线与误差收敛图，全程 XSS 转义与密钥脱敏 |
 | `dataset.py` | 真实负载 JSONL 解析（OpenAI Chat / ShareGPT / 纯 prompt）、长度分桶确定性采样与思维链（`reasoning_content` / `content`）拆分工具库（已通过 `run --dataset` 接入 CLI） |
 | `ci_gate.py` | 自动识别 `compare`/`suite`/`sweep`/`parity` JSON，生成严格可解析的 JUnit XML（剔除非法 XML 1.0 控制字符）与 GitHub Actions Markdown 摘要，全量脱敏 `api_key` |
 | `__init__.py` | 包元信息（`__version__`） |
@@ -125,9 +128,9 @@ flowchart LR
 | `engines/rust/` | Rust 2021 高性能引擎（`tokio` + `hyper` 1 + `hyper-rustls`），提供 `infer-bench-rs run` 与高并发 keep-alive `infer-bench-rs mock`（不支持故障注入）；内部模块与 Python 一一对应（`cli`/`scenario`/`sse`/`runner`/`metrics`/`report`/`mock`） |
 | `engines/cpp/` | 零第三方下载的 C++20 + 系统 `libcurl` 引擎（`infer-bench-cpp`，仅支持 `run`）；通过 `shard.cpp` 按工作线程分片，每线程独立 `curl_multi` 事件循环与连接池以消除热路径锁竞争；`make test` 在 ASan/UBSan 下验证纯逻辑组件 |
 | `scenarios/` | 内置 YAML 与负载集：`smoke_mock.yaml`（轻量冒烟）、`v1_high_conc.yaml` / `v1_sustained.yaml`（高并发竞技场）、`v3_real_target.yaml`（真实服务特性模板）、`v4_suite_smoke.yaml`（矩阵套件模板）、`v7_llama_qwen05b.yaml`（本机 `llama-server` 场景模板）及 `prompts_sample.jsonl` |
-| `scripts/` | 独立评测与红队脚本：`v1_arena.py`（高并发多轮中位数与峰值 RSS 竞技场）、`v3_chaos_arena.py`（跨引擎混沌对抗靶机与不变量校验）、`v6_e2e_redteam.py`（端到端安全/契约红队审计）、`v7_sim_parity_audit.py`（Real-vs-Sim 契约与脱敏不变量审计） |
-| `tests/acceptance/` | 锁定验收测试（`test_v0_acceptance.py` 至 `test_v7_acceptance.py`，共 7 套），由 Architect 维护，约束各版本公共契约 |
-| `tests/unit/` | 单元与 CLI 行为测试（19 个测试文件），覆盖各模块边界条件、畸形输入与异常路径 |
+| `scripts/` | 独立评测与红队脚本：`v1_arena.py`（高并发多轮中位数与峰值 RSS 竞技场）、`v3_chaos_arena.py`（跨引擎混沌对抗靶机与不变量校验）、`v6_e2e_redteam.py`（端到端安全/契约红队审计）、`v7_sim_parity_audit.py`（Real-vs-Sim 契约与脱敏不变量审计）、`v8_calibration_audit.py`（Cost Model 校准留出隔离与脱敏审计） |
+| `tests/acceptance/` | 锁定验收测试（`test_v0_acceptance.py` 至 `test_v8_acceptance.py`，共 8 套），由 Architect 维护，约束各版本公共契约 |
+| `tests/unit/` | 单元与 CLI 行为测试（23 个测试文件），覆盖各模块边界条件、畸形输入与异常路径 |
 
 ## 3. 关键设计机制
 
@@ -198,8 +201,9 @@ split = extract_reasoning_split(chunks)
 - **OpenAI 兼容基址规范化与双口径 TTFT**：`real_target.py` 通过 `resolve_openai_endpoint` 自动识别已含 `/v1` 后缀的网关地址（如 `https://opencode.ai/zen/go/v1`），避免拼接出 `/v1/v1/...`；默认 `ttft_mode="first_non_empty"` 将首个非空 `reasoning_content`/`reasoning`/`content` 计为 `ttft_ms` 并单独记录 `first_content_ms`（可显式切换 `content_only`）。
 - **诚实标签与 Fail-Closed 回放对账**：`sim_bridge.py` 强制实测与模拟完全隔离——仅接受带有完整正整数 `prompt_tokens`/`output_tokens` 的成功请求（绝不猜测 token 数），并要求 `llm_server` 回放 JSON 显式返回 `simulated === true` 与非空 `costModelVersion`；`parity.json` 同时可由 `infer-bench report` 渲染为对比战报，并由 `infer-bench ci-gate` 导出 JUnit XML / GitHub Summary。
 - **受保护本地 Profile（`0600`）**：`profiles.py` 将多目标连接配置保存在 `~/.config/infer-bench/profiles.yaml`（目录 `0700`、文件 `0600`），优先推荐使用 `--api-key-env <VAR>` 间接引用密钥，避免命令行参数或配置持久化明文凭证，所有错误与报告输出自动执行密钥脱敏。
+- **V8 真机-模拟闭环校准**：`ladder_runner.py` 一键采集多并发阶梯 Trace 与 Prefix Cache A/B 对照；`calibrator.py` 严格在 Fit 并发集上优化参数、冻结后才在 Holdout 并发集上做独立验证（零留出泄露），并输出可直接合入 `llm_server` 的 TypeScript Profile 片段；`calibration_dashboard.py` 渲染 Before/After 三曲线收敛战报，`parity-ladder` / `calibrate` / `report` 已全部接入 `cli.py`。
 
-## 4. 版本演进速览（v0 → v7）
+## 4. 版本演进速览（v0 → v8）
 
 | 版本 | 核心能力 | 对应验收 marker / 验证入口 |
 |---|---|---|
@@ -211,3 +215,4 @@ split = extract_reasoning_split(chunks)
 | `v5` | `infer-bench sweep` 并发阶梯扫频、绝对 SLO 容量拐点寻优（`max_safe_concurrency` / `peak_safe_tok_s`）与提前中止 | `v5_sweep` |
 | `v6` | 三线并行交付：离线单文件 HTML/SVG 战报（`report`）、JSONL 数据集与思维链拆分（`dataset.py`）、CI 门禁导出（`ci-gate`）与 `v6_e2e_redteam.py` | `v6_dashboard`, `v6_dataset`, `v6_ci_gate` |
 | `v7` + `profiles` | 真实模型探活与 `llama-server` 托管（`probe` / `run --trace-out`）、`llm_server` 无头回放对账（`parity`）、Real-vs-Sim 离线战报（`parity_dashboard.py`）、`v7_sim_parity_audit.py` 及 `0600` 本地目标配置（`profile`） | `v7_real_target`, `v7_sim_bridge`, `v7_parity_dashboard`、`tests/unit/test_profiles.py` |
+| `v8` | 真机-模拟闭环校准与一键阶梯对账：`ladder_runner.py`（阶梯采集与 Prefix Cache A/B）、`calibrator.py`（留出隔离 Cost Model 拟合）与 `v8_calibration_audit.py`、`calibration_dashboard.py`（Before/After 离线战报）、`parity-ladder` / `calibrate` / `report` 路由 | `v8_ladder`, `v8_calibrator`, `v8_dashboard` |

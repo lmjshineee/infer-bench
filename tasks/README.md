@@ -89,3 +89,13 @@
 - **单流校准对齐（`c=1`）**：实测 `212.1 tok/s` / `TTFT P95 28.3 ms` vs 模拟 `210.6 tok/s`（`-0.7%`） / `27.3 ms`（`-3.7%`），`makespan` 偏差仅 `+0.7%`。
 - **并发阶梯偏差暴露（`c=1..16`）**：随并发升至 `2/4/8/16`，模拟相对实测吞吐偏差由 `-0.7%` 递增至 `+28.9% / +41.0% / +50.0% / +58.1%`（实测 `c=8→16` 吞吐仅微增 `548→590 tok/s`，`TTFT P95` 与 `TPOT P50` 翻倍至 `275 ms` / `19.0 ms`），量化暴露真实 prefill/decode 交错抢占开销。
 - **真实客户端前缀缓存加速（`c=1`，6 请求）**：`cache_prompt=False` `TTFT P50 = 48.31 ms` → `cache_prompt=True` `TTFT P50 = 17.91 ms`（**2.70× 加速 / -62.9%**，`cached_tokens = 285..462`）。
+
+## v8 · 真机-模拟闭环校准与一键阶梯对账（三线零冲突并行，标准非 `fast` 模型）
+
+> 前置已完成：`/Users/yunni/Projects/llm_server/src/cli/replay.ts` 支持 `engine.cost` 候选覆写与 `+override` 诚实标注（`pnpm check` 18/18 文件、116/116 测试全绿），以及 `SPEC.md` §13、`schemas.py`、`sim_bridge.py`、`tests/acceptance/test_v8_acceptance.py` 锁定契约。
+
+| 任务单 | 负责 Agent（标准非 `fast` 模型） | 分支名建议 | 专属交付 | 状态 |
+|---|---|---|---|---|
+| [V8A-claude-ladder-runner.md](V8A-claude-ladder-runner.md) | Claude Code | `feat/v8a-claude-ladder-runner` | `ladder_runner.py` 一键并发阶梯 Trace 采集与前缀缓存 A/B 对照 | `ready` |
+| [V8B-codex-calibrator.md](V8B-codex-calibrator.md) | Codex CLI | `feat/v8b-codex-calibrator` | `calibrator.py` 留出隔离 Cost Model 拟合器与 `v8_calibration_audit.py` | `ready` |
+| [V8C-pi-calibration-dashboard.md](V8C-pi-calibration-dashboard.md) | `pi` | `feat/v8c-pi-calibration-dashboard` | `calibration_dashboard.py` Before/After 三曲线离线 HTML/SVG 战报 | `ready` |

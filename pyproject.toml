@@ -48,6 +48,9 @@ markers = [
     "v7_real_target: V7A real model target probe, llama-server lifecycle & trace engine (Claude Code)",
     "v7_sim_bridge: V7B llm_server replay bridge & sim-to-real parity audit (Codex CLI)",
     "v7_dashboard: V7C real-vs-sim offline HTML/SVG parity dashboard (pi)",
+    "v8_ladder: V8A concurrency ladder trace collector & prefix cache A/B runner (Claude Code)",
+    "v8_calibrator: V8B llm_server cost model calibrator & adversarial audit (Codex CLI)",
+    "v8_dashboard: V8C before/after calibration offline HTML/SVG dashboard (pi)",
 ]
 
 [tool.ruff]

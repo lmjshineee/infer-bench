@@ -21,6 +21,18 @@ from infer_bench.schemas import (
 
 PARITY_SCHEMA_VERSION = "1.0"
 ALLOWED_SCHEDULERS = ("continuous-batching", "fcfs")
+ALLOWED_COST_MODEL_KEYS = (
+    "stepOverheadMs",
+    "prefillBaseMs",
+    "prefillMsPerToken",
+    "prefillMsPerAttentionPair",
+    "decodeBaseMs",
+    "decodeMsPerRequest",
+    "decodeMsPerContextToken",
+    "decodeFlopsPerRequest",
+    "decodeFlopsPerSecond",
+)
+_ALLOWED_COST_KEY_SET = frozenset(ALLOWED_COST_MODEL_KEYS)
 
 _METRIC_ORDER = (
     "makespan_ms",
@@ -285,6 +297,7 @@ def run_llm_server_replay(
     kv_blocks: int = 2048,
     block_size: int = 16,
     schedulers: Sequence[str] = ("continuous-batching", "fcfs"),
+    cost_overrides: Mapping[str, float] | None = None,
     replay_cmd: Sequence[str] | None = None,
     timeout_s: float = 60.0,
 ) -> dict[str, SimSummarySnapshot]:
@@ -307,7 +320,7 @@ def run_llm_server_replay(
             raise ValueError(f"requests[{index}] must be a mapping")
         request_payload.append(dict(request))
 
-    engine_payload = {
+    engine_payload: dict[str, Any] = {
         "maxBatchSize": _require_positive_int(max_batch_size, "max_batch_size"),
         "prefillChunkSize": _require_positive_int(prefill_chunk_size, "prefill_chunk_size"),
         "maxNumBatchedTokens": _require_positive_int(
@@ -318,6 +331,20 @@ def run_llm_server_replay(
             "totalBlocks": _require_positive_int(kv_blocks, "kv_blocks"),
         },
     }
+    if cost_overrides is not None:
+        if not isinstance(cost_overrides, Mapping):
+            raise ValueError("cost_overrides must be a mapping of cost model keys to floats")
+        normalized_cost: dict[str, float] = {}
+        for key, value in cost_overrides.items():
+            if not isinstance(key, str) or key not in _ALLOWED_COST_KEY_SET:
+                raise ValueError(
+                    f"unsupported cost override key {key!r}; allowed: {ALLOWED_COST_MODEL_KEYS}"
+                )
+            if not _is_finite_number(value):
+                raise ValueError(f"cost_overrides[{key!r}] must be a finite number, got {value!r}")
+            normalized_cost[key] = float(value)
+        if normalized_cost:
+            engine_payload["cost"] = normalized_cost
     timeout_seconds = _require_positive_number(timeout_s, "timeout_s")
 
     if isinstance(schedulers, (str, bytes)):

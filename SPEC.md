@@ -266,3 +266,52 @@ infer-bench sweep --scenario <path.yaml> --target <base_url> --concurrencies <c1
 
 ### 12.6 v7 锁定契约
 `src/infer_bench/schemas.py`（`TargetInfo` / `TraceProvenance` / `RequestTraceRecord` / `BenchmarkTrace` / `ParityMetricDelta` / `SimSummarySnapshot` / `ParityRules` / `ParityStepComparison` / `ParityReport`）与 `tests/acceptance/test_v7_acceptance.py`。
+
+## 13. v8 路线：真机-模拟闭环校准与一键阶梯对账
+
+### 13.1 v8 目标与分工原则
+解决 v7 阶梯实测暴露的「高并发吞吐/延迟与 `llm_server` 模拟天花板偏差」问题，构建「一键多并发阶梯采集 + 前缀缓存 A/B 对照 → 无留出泄露的 Cost Model 校准拟合 → 校准前后三曲线离线战报」全自动闭环，延续按特长三线零冲突并行交付（全部采用标准非 `fast` 模型）：
+- **V8A（Claude Code）· 一键并发阶梯采集与前缀缓存 A/B 对照**：`src/infer_bench/ladder_runner.py`
+- **V8B（Codex CLI）· Cost Model 校准拟合器与对抗审计**：`src/infer_bench/calibrator.py`、`scripts/v8_calibration_audit.py`
+- **V8C（`pi`）· 校准前后对比离线战报**：`src/infer_bench/calibration_dashboard.py`
+
+### 13.2 v8 明确 Non-goals 与兼容红线
+- **严禁破坏既有契约**：不得修改 v0–v7 既有 dataclass（`BenchmarkReport`、`ScenarioConfig`、`BenchmarkTrace`、`ParityReport` 等）与现有测试、Rust/C++ 引擎行为。
+- **严禁留出集泄露（No Holdout Leakage）**：优化迭代过程中目标函数与所有中间 `run_llm_server_replay` 评估**绝对禁止**读取或运行 `holdout_concurrencies`；`holdout_concurrencies` 仅可在校准开始前（基线 `before_parity`）与参数完全冻结后（最终 `after_parity`）各评估一次。
+- **诚实标签铁律**：`CalibrationReport` 必须保留非空 `measured_source` 与 `simulated_source`；`llm_server` 仅使用参数覆写时必须保持 `simulated=True` 且 `costModelVersion` 诚实标注 `+override`，严禁伪造未实测数值或篡改历史基线。
+- **离线可测**：所有单元、验收与红队审计测试必须在无 GPU、无外网环境下 100% 确定性通过。
+
+### 13.3 V8A 一键并发阶梯采集与前缀缓存对照契约（`ladder_runner.py`）
+- `parse_ladder_concurrencies(raw) -> list[int]`：同时接受逗号分隔字符串（如 `"8,1,4,2"`）或整数序列，校验非空、无重复、全部为严格正整数（拒绝 `bool`/浮点/`<= 0`），返回升序列表 `[1, 2, 4, 8]`。
+- `run_concurrency_ladder(...) -> LadderManifest`：
+  - 支持远程目标（`target_url`）或托管本机 `llama-server`（`llama_config`），二者必须**互斥且二选一**（同为 `None` 或同非 `None` 时抛出 `ValueError`）；
+  - 严禁原地修改输入 `ScenarioConfig`（每次按阶梯克隆并覆写 `max_concurrency = c`），支持透传 `DatasetSample` 序列、`temperature` 与 `cache_prompt`；
+  - 将每档原始报告与 Trace 落盘至 `<out_dir>/steps/c<c>_report.json` 与 `<out_dir>/steps/c<c>_trace.json`，写出 `<out_dir>/manifest.json`（`LadderManifest`），全部产物对非空 `api_key` 执行全文 `***` 脱敏。
+- `write_ladder_manifest` / `load_ladder_manifest` / `load_ladder_traces`：支持 `manifest.json` 读写校验，并基于 `manifest`（解析相对或绝对 `trace_path`）还原 `{concurrency: BenchmarkTrace}` 字典（缺失或损坏时 fail-closed）。
+- `run_prefix_cache_ab(...) -> PrefixCacheComparison`：在同一目标与负载下依次执行 `cache_prompt=False`（cold）与 `cache_prompt=True`（warm）两轮实测，落盘 `cold_trace.json`、`warm_trace.json` 与 `prefix_cache_ab.json`，计算 `ttft_p50_speedup`、`ttft_p50_reduction_pct`、`warm_cached_tokens_total`、`warm_prompt_tokens_total` 与 `warm_cache_hit_rate` 并全程脱敏 `api_key`。
+
+### 13.4 V8B Cost Model 校准拟合与对抗审计契约（`calibrator.py` + `scripts/v8_calibration_audit.py`）
+- `split_fit_holdout_concurrencies(concurrencies, *, holdout_concurrencies=None) -> tuple[list[int], list[int]]`：
+  - 校验 `concurrencies` 为非空、无重复正整数并按升序规范化；
+  - 当 `holdout_concurrencies is None` 且阶梯数 `>= 4` 时，确定性选取内部偶位索引并发（`[sorted_c[i] for i in range(1, len(sorted_c) - 1, 2)]`，如 `[1,2,4,8,16]` → fit `[1,4,16]` / holdout `[2,8]`）；阶梯数 `< 4` 时 `holdout=[]`；
+  - 显式传入 `holdout_concurrencies` 时校验非重复、全为正整数、为 `concurrencies` 真子集且保留至少 1 个 `fit` 并发，否则抛出 `ValueError`。
+- `score_parity_report(parity, *, concurrencies=None, objective_metrics=DEFAULT_OBJECTIVE_METRICS) -> CalibrationMetricScore`：计算指定并发子集与目标指标上的平均绝对相对误差（`fit_mape_pct`）与最大绝对误差（`max_abs_err_pct`）；若对应步长/指标缺失或 `rel_error_pct` 为 `None`/非有限值，fail-closed 抛出 `ValueError`。
+- `calibrate_cost_model(...) -> CalibrationReport`：
+  - 严格校验 `base_cost`（键必须在 `ALLOWED_COST_KEYS` 中且值为有限正/非负数，拒绝 `bool`/`NaN`/`inf`/负值及零值受限参数）；校验 `tunable_params` 非空且均在 `base_cost` 与 `ALLOWED_COST_KEYS` 中；
+  - **基线评估**：用 `base_cost` 对全量阶梯做一次 `before_parity` 评估并分别计算 `fit_mape_pct` 与 `holdout_mape_pct`；
+  - **纯 Fit 集坐标搜索/数值优化**：仅在 `fit_concurrencies` 上调用 `run_llm_server_replay(..., cost_overrides=candidate)` 与 `build_ladder_parity_report` 寻优（**严禁在迭代过程中传入或触碰 `holdout_concurrencies`**），支持 `max_evaluations` 预算控制；
+  - **冻结后终评**：锁定最优 `calibrated_cost` 后对全量阶梯计算 `after_parity` 与 `after_score`（含独立的 `holdout_mape_pct`），生成 `param_changes` 与可直接粘贴进 `llm_server/src/core/cost-profiles.ts` 的 `ts_profile_snippet`；若配置了 `rules`（`ParityRules`），按 `after_parity.passed` 判定最终 `passed`。
+- `render_calibration_markdown` 与 `write_calibration_artifacts`：写出 `calibration.json` 与 `calibration.md` 并对非空 `api_key` 全文脱敏。
+- `scripts/v8_calibration_audit.py [--json-out <path>]`：4 项离线确定性对抗审计（`invalid_cost_bounds_fail_closed`、`holdout_isolation_no_leakage`、`simulated_label_and_monotonic_fit_invariants`、`secret_redaction_audit`），退出码 `0`/`2`/`1`。
+
+### 13.5 V8C 校准前后对比离线战报契约（`calibration_dashboard.py`）
+- `detect_calibration_report(payload) -> bool` 与 `load_calibration_report(path) -> CalibrationReport`：精确识别 `CalibrationReport`（必须含非空 `base_profile`、`calibrated_profile_id`、`ts_profile_snippet`、`before_parity`、`after_parity` 且区分于 `ParityReport`/`BenchmarkReport`/`SuiteReport`/`SweepReport`）。
+- `render_calibration_html(report, *, title=None, api_key=None) -> str` 与 `write_calibration_html(input_path, out_path, *, title=None, api_key=None) -> Path`：
+  - 单文件离线 HTML5 + 内联 `<style>` + 内联 `<svg>`，**严禁任何外链 `http(s)://` 脚本、样式或字体**；
+  - 明确展示 `MEASURED` vs `SIMULATED`、`Before` vs `After`、以及每个并发阶梯的 `Fit` / `Holdout` 角色徽章，展示 `fit_mape_pct`、`holdout_mape_pct`、`max_abs_err_pct` 与门禁状态；
+  - 内联 SVG 图表：并发阶梯吞吐（tok/s）与 TTFT P95（ms）的 `MEASURED` / `Before` / `After` 三曲线对比，以及各并发误差收敛对比柱状图；
+  - 展示参数变化明细表（`before` / `after` / `rel_change_pct`）与可复制的 `ts_profile_snippet` 代码块；
+  - 全部外部文本必须 `html.escape(..., quote=True)` 防 XSS，非空 `api_key` 全文替换为 `***`。
+
+### 13.6 v8 锁定契约
+`src/infer_bench/schemas.py`（`LadderStepEntry` / `LadderManifest` / `PrefixCacheComparison` / `CalibrationParamChange` / `CalibrationMetricScore` / `CalibrationReport`）与 `tests/acceptance/test_v8_acceptance.py`。

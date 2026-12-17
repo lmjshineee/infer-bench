@@ -1078,3 +1078,73 @@ def test_real_llm_server_replay_integration_when_available() -> None:
     assert report.passed is True
     assert len(report.deltas) == 6
     assert report.cost_model_version == "measured-m5-q4-0.5b"
+
+
+def test_run_llm_server_replay_passes_and_validates_cost_overrides(tmp_path: Path) -> None:
+    captured_path = tmp_path / "captured.json"
+    fake_script = tmp_path / "fake_replay.py"
+    fake_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "from pathlib import Path",
+                "payload = json.loads(sys.stdin.read())",
+                f"Path({str(captured_path)!r}).write_text(json.dumps(payload), encoding='utf-8')",
+                "print(json.dumps({",
+                "  'schemaVersion': '1.0',",
+                "  'simulated': True,",
+                "  'costModelVersion': f\"{payload['profile']}+override\",",
+                "  'runs': [{",
+                "    'strategy': 'continuous-batching',",
+                "    'summary': {",
+                "      'simulated': True,",
+                "      'totalRequests': len(payload['requests']),",
+                "      'completedRequests': len(payload['requests']),",
+                "      'makespanMs': 120.0,",
+                "      'throughputRequestsPerSecond': 10.0,",
+                "      'throughputOutputTokensPerSecond': 250.0,",
+                "      'ttftMs': {'p50': 20.0, 'p95': 30.0},",
+                "      'tpotMs': {'p50': 4.0, 'p95': 5.0},",
+                "      'e2eMs': {'p95': 100.0},",
+                "      'avgDecodeBatchSize': 2.0,",
+                "      'prefixCache': {'tokenHitRate': 0.0},",
+                "      'kvPeakPhysicalBlocks': 8,",
+                "    },",
+                "  }],",
+                "}))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    trace = _sample_trace()
+    requests = trace_to_sim_requests(trace)
+    runs = run_llm_server_replay(
+        requests,
+        llm_server_dir=tmp_path,
+        schedulers=("continuous-batching",),
+        cost_overrides={"decodeBaseMs": 4.5, "decodeFlopsPerSecond": 500_000_000_000.0},
+        replay_cmd=[sys.executable, str(fake_script)],
+    )
+    assert runs["continuous-batching"].cost_model_version == "measured-m5-q4-0.5b+override"
+    captured = json.loads(captured_path.read_text(encoding="utf-8"))
+    assert captured["engine"]["cost"] == {
+        "decodeBaseMs": 4.5,
+        "decodeFlopsPerSecond": 500_000_000_000.0,
+    }
+
+    with pytest.raises(ValueError, match="unsupported cost override"):
+        run_llm_server_replay(
+            requests,
+            llm_server_dir=tmp_path,
+            cost_overrides={"notACostField": 1.0},
+            replay_cmd=[sys.executable, str(fake_script)],
+        )
+    for bad_value in (True, math.nan, math.inf, "1.0"):
+        with pytest.raises(ValueError, match="finite number"):
+            run_llm_server_replay(
+                requests,
+                llm_server_dir=tmp_path,
+                cost_overrides={"decodeBaseMs": bad_value},  # type: ignore[dict-item]
+                replay_cmd=[sys.executable, str(fake_script)],
+            )

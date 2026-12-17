@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -1005,4 +1006,343 @@ class ParityReport:
             simulated_peak_concurrency=_opt_int(data, "simulated_peak_concurrency"),
             failures=[str(item) for item in list(data.get("failures", []))],
             notes=[str(item) for item in list(data.get("notes", []))],
+        )
+
+
+def _require_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an int, got {value!r}")
+    return value
+
+
+def _require_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{field_name} must be a float, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return result
+
+
+def _require_int_list(value: Any, field_name: str) -> list[int]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field_name} must be a list")
+    return [_require_int(item, f"{field_name}[]") for item in value]
+
+
+def _require_float_dict(value: Any, field_name: str) -> dict[str, float]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} must be a mapping")
+    return {
+        str(k): _require_finite_float(v, f"{field_name}.{k}")
+        for k, v in value.items()
+    }
+
+
+@dataclass(slots=True)
+class LadderStepEntry:
+    concurrency: int
+    trace_path: str
+    report_path: str | None = None
+    completed_requests: int = 0
+    failed_requests: int = 0
+    error_rate: float = 0.0
+    output_tokens_per_sec: float = 0.0
+    ttft_p95_ms: float | None = None
+    tpot_p50_ms: float | None = None
+    e2e_p95_ms: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LadderStepEntry:
+        return cls(
+            concurrency=_require_int(data["concurrency"], "LadderStepEntry.concurrency"),
+            trace_path=str(data["trace_path"]),
+            report_path=_opt_str(data, "report_path"),
+            completed_requests=_require_int(
+                data.get("completed_requests", 0), "LadderStepEntry.completed_requests"
+            ),
+            failed_requests=_require_int(
+                data.get("failed_requests", 0), "LadderStepEntry.failed_requests"
+            ),
+            error_rate=_require_finite_float(
+                data.get("error_rate", 0.0), "LadderStepEntry.error_rate"
+            ),
+            output_tokens_per_sec=_require_finite_float(
+                data.get("output_tokens_per_sec", 0.0),
+                "LadderStepEntry.output_tokens_per_sec",
+            ),
+            ttft_p95_ms=_opt_float(data, "ttft_p95_ms"),
+            tpot_p50_ms=_opt_float(data, "tpot_p50_ms"),
+            e2e_p95_ms=_opt_float(data, "e2e_p95_ms"),
+        )
+
+
+@dataclass(slots=True)
+class LadderManifest:
+    schema_version: str
+    scenario: str
+    target_url: str
+    concurrencies: list[int]
+    provenance: TraceProvenance
+    steps: list[LadderStepEntry] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "scenario": self.scenario,
+            "target_url": self.target_url,
+            "concurrencies": list(self.concurrencies),
+            "provenance": self.provenance.to_dict(),
+            "steps": [item.to_dict() for item in self.steps],
+            "notes": list(self.notes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LadderManifest:
+        prov_raw = data["provenance"]
+        if not isinstance(prov_raw, dict):
+            raise ValueError("LadderManifest.provenance must be a mapping")
+        steps_raw = data.get("steps", [])
+        if not isinstance(steps_raw, list):
+            raise ValueError("LadderManifest.steps must be a list")
+        notes_raw = data.get("notes", [])
+        if not isinstance(notes_raw, list):
+            raise ValueError("LadderManifest.notes must be a list")
+        return cls(
+            schema_version=str(data["schema_version"]),
+            scenario=str(data["scenario"]),
+            target_url=str(data["target_url"]),
+            concurrencies=_require_int_list(data["concurrencies"], "LadderManifest.concurrencies"),
+            provenance=TraceProvenance.from_dict(prov_raw),
+            steps=[LadderStepEntry.from_dict(item) for item in steps_raw],
+            notes=[str(item) for item in notes_raw],
+        )
+
+
+@dataclass(slots=True)
+class PrefixCacheComparison:
+    schema_version: str
+    scenario: str
+    target_url: str
+    provenance: TraceProvenance
+    cold_trace_path: str | None
+    warm_trace_path: str | None
+    cold_ttft_p50_ms: float | None
+    warm_ttft_p50_ms: float | None
+    cold_ttft_p95_ms: float | None
+    warm_ttft_p95_ms: float | None
+    ttft_p50_speedup: float | None
+    ttft_p50_reduction_pct: float | None
+    warm_cached_tokens_total: int = 0
+    warm_prompt_tokens_total: int = 0
+    warm_cache_hit_rate: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "scenario": self.scenario,
+            "target_url": self.target_url,
+            "provenance": self.provenance.to_dict(),
+            "cold_trace_path": self.cold_trace_path,
+            "warm_trace_path": self.warm_trace_path,
+            "cold_ttft_p50_ms": self.cold_ttft_p50_ms,
+            "warm_ttft_p50_ms": self.warm_ttft_p50_ms,
+            "cold_ttft_p95_ms": self.cold_ttft_p95_ms,
+            "warm_ttft_p95_ms": self.warm_ttft_p95_ms,
+            "ttft_p50_speedup": self.ttft_p50_speedup,
+            "ttft_p50_reduction_pct": self.ttft_p50_reduction_pct,
+            "warm_cached_tokens_total": self.warm_cached_tokens_total,
+            "warm_prompt_tokens_total": self.warm_prompt_tokens_total,
+            "warm_cache_hit_rate": self.warm_cache_hit_rate,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PrefixCacheComparison:
+        prov_raw = data["provenance"]
+        if not isinstance(prov_raw, dict):
+            raise ValueError("PrefixCacheComparison.provenance must be a mapping")
+        return cls(
+            schema_version=str(data["schema_version"]),
+            scenario=str(data["scenario"]),
+            target_url=str(data["target_url"]),
+            provenance=TraceProvenance.from_dict(prov_raw),
+            cold_trace_path=_opt_str(data, "cold_trace_path"),
+            warm_trace_path=_opt_str(data, "warm_trace_path"),
+            cold_ttft_p50_ms=_opt_float(data, "cold_ttft_p50_ms"),
+            warm_ttft_p50_ms=_opt_float(data, "warm_ttft_p50_ms"),
+            cold_ttft_p95_ms=_opt_float(data, "cold_ttft_p95_ms"),
+            warm_ttft_p95_ms=_opt_float(data, "warm_ttft_p95_ms"),
+            ttft_p50_speedup=_opt_float(data, "ttft_p50_speedup"),
+            ttft_p50_reduction_pct=_opt_float(data, "ttft_p50_reduction_pct"),
+            warm_cached_tokens_total=_require_int(
+                data.get("warm_cached_tokens_total", 0),
+                "PrefixCacheComparison.warm_cached_tokens_total",
+            ),
+            warm_prompt_tokens_total=_require_int(
+                data.get("warm_prompt_tokens_total", 0),
+                "PrefixCacheComparison.warm_prompt_tokens_total",
+            ),
+            warm_cache_hit_rate=_require_finite_float(
+                data.get("warm_cache_hit_rate", 0.0),
+                "PrefixCacheComparison.warm_cache_hit_rate",
+            ),
+        )
+
+
+@dataclass(slots=True)
+class CalibrationParamChange:
+    name: str
+    before: float
+    after: float
+    rel_change_pct: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CalibrationParamChange:
+        return cls(
+            name=str(data["name"]),
+            before=_require_finite_float(data["before"], "CalibrationParamChange.before"),
+            after=_require_finite_float(data["after"], "CalibrationParamChange.after"),
+            rel_change_pct=_opt_float(data, "rel_change_pct"),
+        )
+
+
+@dataclass(slots=True)
+class CalibrationMetricScore:
+    fit_mape_pct: float
+    holdout_mape_pct: float | None
+    max_abs_err_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CalibrationMetricScore:
+        return cls(
+            fit_mape_pct=_require_finite_float(
+                data["fit_mape_pct"], "CalibrationMetricScore.fit_mape_pct"
+            ),
+            holdout_mape_pct=_opt_float(data, "holdout_mape_pct"),
+            max_abs_err_pct=_require_finite_float(
+                data["max_abs_err_pct"], "CalibrationMetricScore.max_abs_err_pct"
+            ),
+        )
+
+
+@dataclass(slots=True)
+class CalibrationReport:
+    schema_version: str
+    title: str
+    base_profile: str
+    calibrated_profile_id: str
+    measured_source: str
+    simulated_source: str
+    provenance: TraceProvenance
+    fit_concurrencies: list[int]
+    holdout_concurrencies: list[int]
+    objective_metrics: list[str]
+    evaluations: int
+    passed: bool
+    rules: ParityRules
+    before_score: CalibrationMetricScore
+    after_score: CalibrationMetricScore
+    base_cost: dict[str, float]
+    calibrated_cost: dict[str, float]
+    param_changes: list[CalibrationParamChange]
+    before_parity: ParityReport
+    after_parity: ParityReport
+    ts_profile_snippet: str
+    failures: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "title": self.title,
+            "base_profile": self.base_profile,
+            "calibrated_profile_id": self.calibrated_profile_id,
+            "measured_source": self.measured_source,
+            "simulated_source": self.simulated_source,
+            "provenance": self.provenance.to_dict(),
+            "fit_concurrencies": list(self.fit_concurrencies),
+            "holdout_concurrencies": list(self.holdout_concurrencies),
+            "objective_metrics": list(self.objective_metrics),
+            "evaluations": self.evaluations,
+            "passed": self.passed,
+            "rules": self.rules.to_dict(),
+            "before_score": self.before_score.to_dict(),
+            "after_score": self.after_score.to_dict(),
+            "base_cost": dict(self.base_cost),
+            "calibrated_cost": dict(self.calibrated_cost),
+            "param_changes": [item.to_dict() for item in self.param_changes],
+            "before_parity": self.before_parity.to_dict(),
+            "after_parity": self.after_parity.to_dict(),
+            "ts_profile_snippet": self.ts_profile_snippet,
+            "failures": list(self.failures),
+            "notes": list(self.notes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CalibrationReport:
+        prov_raw = data["provenance"]
+        if not isinstance(prov_raw, dict):
+            raise ValueError("CalibrationReport.provenance must be a mapping")
+        rules_raw = data.get("rules", {})
+        if not isinstance(rules_raw, dict):
+            raise ValueError("CalibrationReport.rules must be a mapping")
+        obj_raw = data.get("objective_metrics")
+        if not isinstance(obj_raw, list):
+            raise ValueError("CalibrationReport.objective_metrics must be a list")
+        before_score_raw = data["before_score"]
+        after_score_raw = data["after_score"]
+        if not isinstance(before_score_raw, dict) or not isinstance(after_score_raw, dict):
+            raise ValueError("CalibrationReport.before_score and after_score must be mappings")
+        changes_raw = data.get("param_changes", [])
+        if not isinstance(changes_raw, list):
+            raise ValueError("CalibrationReport.param_changes must be a list")
+        before_parity_raw = data["before_parity"]
+        after_parity_raw = data["after_parity"]
+        if not isinstance(before_parity_raw, dict) or not isinstance(after_parity_raw, dict):
+            raise ValueError("CalibrationReport.before_parity and after_parity must be mappings")
+        failures_raw = data.get("failures", [])
+        notes_raw = data.get("notes", [])
+        if not isinstance(failures_raw, list) or not isinstance(notes_raw, list):
+            raise ValueError("CalibrationReport.failures and notes must be lists")
+
+        return cls(
+            schema_version=str(data["schema_version"]),
+            title=str(data["title"]),
+            base_profile=str(data["base_profile"]),
+            calibrated_profile_id=str(data["calibrated_profile_id"]),
+            measured_source=str(data["measured_source"]),
+            simulated_source=str(data["simulated_source"]),
+            provenance=TraceProvenance.from_dict(prov_raw),
+            fit_concurrencies=_require_int_list(
+                data["fit_concurrencies"], "CalibrationReport.fit_concurrencies"
+            ),
+            holdout_concurrencies=_require_int_list(
+                data["holdout_concurrencies"], "CalibrationReport.holdout_concurrencies"
+            ),
+            objective_metrics=[str(item) for item in obj_raw],
+            evaluations=_require_int(data["evaluations"], "CalibrationReport.evaluations"),
+            passed=_require_bool(data["passed"], "CalibrationReport.passed"),
+            rules=ParityRules.from_dict(rules_raw),
+            before_score=CalibrationMetricScore.from_dict(before_score_raw),
+            after_score=CalibrationMetricScore.from_dict(after_score_raw),
+            base_cost=_require_float_dict(data["base_cost"], "CalibrationReport.base_cost"),
+            calibrated_cost=_require_float_dict(
+                data["calibrated_cost"], "CalibrationReport.calibrated_cost"
+            ),
+            param_changes=[CalibrationParamChange.from_dict(item) for item in changes_raw],
+            before_parity=ParityReport.from_dict(before_parity_raw),
+            after_parity=ParityReport.from_dict(after_parity_raw),
+            ts_profile_snippet=str(data["ts_profile_snippet"]),
+            failures=[str(item) for item in failures_raw],
+            notes=[str(item) for item in notes_raw],
         )

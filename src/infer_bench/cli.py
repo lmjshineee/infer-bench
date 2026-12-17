@@ -564,10 +564,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     ci_gate = subparsers.add_parser(
         "ci-gate",
-        help="export JUnit XML and GitHub Actions summary from compare, suite, or sweep JSON",
+        help=(
+            "export JUnit XML and GitHub Actions summary from compare, suite, "
+            "sweep, or parity JSON"
+        ),
         description="Evaluate a report JSON artifact and export CI gate outputs.",
     )
-    ci_gate.add_argument("--input", required=True, help="path to compare/suite/sweep JSON report")
+    ci_gate.add_argument(
+        "--input",
+        required=True,
+        help="path to compare/suite/sweep/parity JSON report",
+    )
     ci_gate.add_argument("--junit-out", default=None, help="optional output path for JUnit XML")
     ci_gate.add_argument(
         "--markdown-out",

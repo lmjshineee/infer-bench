@@ -446,3 +446,70 @@ async def test_real_target_disambiguates_cycled_sample_ids_and_paces_arrival_off
         assert [item["id"] for item in sim_reqs] == ["dup", "dup#2", "dup#3"]
     finally:
         await runner.cleanup()
+
+
+def test_cli_ci_gate_parity_pass_fail_and_redaction(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret = "sk-v7-cigate-secret"
+    passing_path = tmp_path / "parity-pass.json"
+    passing_report = ParityReport(
+        schema_version="1.0",
+        kind="single",
+        title="cli-parity-pass",
+        measured_source="measured",
+        simulated_source="llm_server",
+        cost_model_version="measured-m5-q4-0.5b",
+        provenance=TraceProvenance(model="qwen-test"),
+        passed=True,
+        deltas=[ParityMetricDelta("makespan_ms", 100.0, 102.0, 2.0, 2.0)],
+    )
+    passing_path.write_text(json.dumps(passing_report.to_dict()), encoding="utf-8")
+
+    code_pass = cli.main(["ci-gate", "--input", str(passing_path), "--json"])
+    out_pass = capsys.readouterr().out
+    assert code_pass == 0
+    summary = json.loads(out_pass)
+    assert summary["kind"] == "parity"
+    assert summary["passed"] is True
+    assert summary["total_checks"] == 1
+    assert summary["failed_checks"] == 0
+
+    failing_path = tmp_path / "parity-fail.json"
+    failing_report = ParityReport(
+        schema_version="1.0",
+        kind="single",
+        title=f"cli-parity-{secret}",
+        measured_source="measured",
+        simulated_source="llm_server",
+        cost_model_version="measured-m5-q4-0.5b",
+        provenance=TraceProvenance(model="qwen-test"),
+        passed=False,
+        deltas=[ParityMetricDelta("ttft_p95_ms", 10.0, 20.0, 10.0, 100.0)],
+        failures=[f"ttft_p95_ms: relative error 100.000% exceeds limit ±15% {secret}"],
+    )
+    failing_path.write_text(json.dumps(failing_report.to_dict()), encoding="utf-8")
+    junit_out = tmp_path / "parity-junit.xml"
+    md_out = tmp_path / "parity-summary.md"
+
+    code_fail = cli.main(
+        [
+            "ci-gate",
+            "--input",
+            str(failing_path),
+            "--junit-out",
+            str(junit_out),
+            "--markdown-out",
+            str(md_out),
+            "--api-key",
+            secret,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code_fail == 2
+    assert secret not in captured.out
+    assert "**Status:** FAIL" in captured.out
+    assert "## Deltas" in captured.out
+    assert secret not in junit_out.read_text(encoding="utf-8")
+    assert secret not in md_out.read_text(encoding="utf-8")

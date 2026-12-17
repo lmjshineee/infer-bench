@@ -134,7 +134,7 @@ uv run infer-bench ci-gate \
 | `sweep` | 按递增并发阶梯压测，评估绝对 SLO 上限并定位 `max_safe_concurrency` 与 `peak_safe_tok_s` | `--scenario --target --concurrencies --out-dir [--engine] [--engine-bin] [--api-key] [--max-ttft-p95-ms] [--max-itl-p95-ms] [--max-e2e-p95-ms] [--max-error-rate] [--stop-on-violation]` | `0` / `2` / `1` |
 | `parity` | 将真实压测 Trace 喂给 `llm_server` 无头模拟器回放，生成 Real vs Sim 对账报告与可选 HTML 战报 | `(--trace \| --step c=trace.json...) --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
 | `report` | 将 `run` / `suite` / `sweep` / `parity` JSON 渲染为零外链单文件 HTML5 + 内联 SVG 战报 | `--input --out [--trace] [--title] [--api-key]` | `0` / `1` |
-| `ci-gate` | 解析 `compare` / `suite` / `sweep` JSON，导出 JUnit XML 与 GitHub Actions Markdown 摘要 | `--input [--junit-out] [--markdown-out] [--api-key] [--json]` | `0` / `2` / `1` |
+| `ci-gate` | 解析 `compare` / `suite` / `sweep` / `parity` JSON，导出 JUnit XML 与 GitHub Actions Markdown 摘要 | `--input [--junit-out] [--markdown-out] [--api-key] [--json]` | `0` / `2` / `1` |
 
 ### 内置压测与红队脚本
 
@@ -196,7 +196,7 @@ uv run infer-bench sweep \
 
 ## 文档导航
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构图、目录与模块职责、核心设计机制（多引擎发现、SSE 字节流解析与错误隔离、`dataset.py` 用法）与 v0 → v6 演进速览。
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构图、目录与模块职责、核心设计机制（多引擎发现、SSE 字节流解析与错误隔离、`dataset.py`、`real_target`/`parity`/`profiles`）与 v0 → v7 演进速览。
 - [SPEC.md](SPEC.md)：各版本锁定需求规格、CLI 契约、数据结构与 Non-goals。
 - [AGENTS.md](AGENTS.md)：多 Agent 协作角色分工与 6 条不可违背铁律。
 - [tasks/README.md](tasks/README.md)：历史任务看板、盲赛成绩单与并行交付记录。

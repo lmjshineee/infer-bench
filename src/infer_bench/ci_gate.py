@@ -10,10 +10,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from infer_bench.schemas import CiGateSummary, SuiteCaseResult, SuiteReport, SweepReport
+from infer_bench.schemas import (
+    CiGateSummary,
+    ParityReport,
+    SuiteCaseResult,
+    SuiteReport,
+    SweepReport,
+)
 
 _XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>'
 _COMPARE_FIELDS = frozenset({"passed", "failures", "metrics"})
+_PARITY_MARKERS = frozenset({"measured_source", "simulated_source", "cost_model_version"})
 _SUITE_MARKERS = frozenset({"results", "engines", "rounds"})
 _SWEEP_MARKERS = frozenset({"steps", "concurrencies", "rules"})
 
@@ -113,8 +120,15 @@ def _suite_case_messages(result: SuiteCaseResult) -> list[str]:
 
 
 def _detect_kind(payload: dict[str, Any]) -> str:
+    has_parity = any(key in payload for key in _PARITY_MARKERS)
     has_suite = any(key in payload for key in _SUITE_MARKERS)
     has_sweep = any(key in payload for key in _SWEEP_MARKERS)
+    if has_parity and has_suite:
+        raise ValueError("payload matches both parity and suite report structures")
+    if has_parity and "concurrencies" in payload:
+        raise ValueError("payload matches both parity and sweep report structures")
+    if has_parity:
+        return "parity"
     if has_suite and has_sweep:
         raise ValueError("payload matches both suite and sweep report structures")
     if has_suite:
@@ -131,11 +145,42 @@ def evaluate_ci_gate(
     *,
     api_key: str | None = None,
 ) -> CiGateSummary:
-    """Evaluate a compare, suite, or sweep JSON payload into a redacted CiGateSummary."""
+    """Evaluate a compare, suite, sweep, or parity JSON payload into a redacted CiGateSummary."""
     if not isinstance(payload, dict):
         raise ValueError(f"payload must be a JSON object, got {type(payload).__name__}")
 
     kind = _detect_kind(payload)
+    if kind == "parity":
+        try:
+            parity_report = ParityReport.from_dict(payload)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid parity payload: {exc}") from exc
+        if (
+            not parity_report.measured_source.strip()
+            or not parity_report.simulated_source.strip()
+            or not parity_report.cost_model_version.strip()
+        ):
+            raise ValueError(
+                "invalid parity payload: measured_source, simulated_source, "
+                "and cost_model_version must be non-empty"
+            )
+        parity_failures = [_clean_text(item, api_key) for item in parity_report.failures]
+        if not parity_report.passed and not parity_failures:
+            parity_failures = [_clean_text("parity gate failed", api_key)]
+        failed_checks = 0 if parity_report.passed else len(parity_failures)
+        if parity_report.kind == "single":
+            base_checks = len(parity_report.deltas)
+        else:
+            base_checks = sum(max(len(step.deltas), 1) for step in parity_report.steps)
+        return CiGateSummary(
+            kind="parity",
+            title=_clean_text(parity_report.title or "Parity", api_key),
+            passed=parity_report.passed,
+            total_checks=max(base_checks, failed_checks, 1),
+            failed_checks=failed_checks,
+            failures=parity_failures,
+        )
+
     if kind == "compare":
         passed = payload["passed"]
         if not isinstance(passed, bool):
@@ -324,6 +369,79 @@ def _normalize_cases(
     return cases
 
 
+def _parity_cases(
+    summary: CiGateSummary,
+    payload: dict[str, Any],
+    api_key: str | None,
+) -> list[_JUnitCase]:
+    raw_failures = payload.get("failures") if isinstance(payload, dict) else None
+    cleaned_failures = (
+        [_clean_text(item, api_key) for item in raw_failures]
+        if isinstance(raw_failures, list)
+        else []
+    )
+    used_indices: set[int] = set()
+
+    def _match_failure(prefix: str) -> list[str]:
+        if summary.passed:
+            return []
+        for idx, message in enumerate(cleaned_failures):
+            if idx in used_indices:
+                continue
+            if message.startswith(prefix):
+                used_indices.add(idx)
+                return [message]
+        return []
+
+    cases: list[_JUnitCase] = []
+    parity_kind = payload.get("kind") if isinstance(payload, dict) else None
+    if parity_kind == "single":
+        deltas = payload.get("deltas") if isinstance(payload, dict) else None
+        if isinstance(deltas, list):
+            for item in deltas:
+                if not isinstance(item, dict):
+                    continue
+                metric = str(item.get("metric", "metric"))
+                cases.append(
+                    _JUnitCase(
+                        name=_clean_text(f"metric {metric}", api_key),
+                        failures=_match_failure(f"{metric}:"),
+                    )
+                )
+    elif parity_kind == "ladder":
+        steps = payload.get("steps") if isinstance(payload, dict) else None
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                concurrency = step.get("concurrency", "?")
+                deltas = step.get("deltas")
+                if isinstance(deltas, list) and deltas:
+                    for delta in deltas:
+                        if not isinstance(delta, dict):
+                            continue
+                        metric = str(delta.get("metric", "metric"))
+                        cases.append(
+                            _JUnitCase(
+                                name=_clean_text(
+                                    f"concurrency {concurrency} / {metric}",
+                                    api_key,
+                                ),
+                                failures=_match_failure(
+                                    f"concurrency {concurrency}: {metric}:"
+                                ),
+                            )
+                        )
+                else:
+                    cases.append(
+                        _JUnitCase(
+                            name=_clean_text(f"concurrency {concurrency}", api_key),
+                            failures=_match_failure(f"concurrency {concurrency}:"),
+                        )
+                    )
+    return cases
+
+
 def render_junit_xml(
     summary: CiGateSummary,
     payload: dict[str, Any],
@@ -337,6 +455,9 @@ def render_junit_xml(
     elif summary.kind == "sweep":
         records = _sweep_cases(payload, api_key)
         prefix = "sweep check"
+    elif summary.kind == "parity":
+        records = _parity_cases(summary, payload, api_key)
+        prefix = "parity check"
     else:
         records = _compare_cases(summary, payload, api_key)
         prefix = "compare check"
@@ -515,6 +636,109 @@ def _append_sweep_markdown(
         lines.append("| " + " | ".join(row) + " |")
 
 
+def _append_parity_markdown(
+    lines: list[str],
+    payload: dict[str, Any],
+    api_key: str | None,
+) -> None:
+    if not isinstance(payload, dict):
+        return
+    mode = str(payload.get("kind", "-"))
+    measured_source = str(payload.get("measured_source", "-"))
+    simulated_source = str(payload.get("simulated_source", "-"))
+    cost_model = str(payload.get("cost_model_version", "-"))
+    lines.extend(
+        [
+            "",
+            f"- Mode: {_md_inline(mode, api_key)}",
+            f"- Labels: MEASURED ({_md_inline(measured_source, api_key)}) "
+            f"vs SIMULATED ({_md_inline(simulated_source, api_key)})",
+            f"- Cost model: {_md_inline(cost_model, api_key)}",
+        ]
+    )
+    provenance = payload.get("provenance")
+    if isinstance(provenance, dict):
+        model = str(provenance.get("model", "")).strip()
+        if model:
+            lines.append(f"- Model: {_md_inline(model, api_key)}")
+
+    if mode == "ladder":
+        measured_peak = payload.get("measured_peak_concurrency")
+        simulated_peak = payload.get("simulated_peak_concurrency")
+        measured_peak_text = "none" if measured_peak is None else str(measured_peak)
+        simulated_peak_text = "none" if simulated_peak is None else str(simulated_peak)
+        lines.append(
+            "- Peak concurrency (measured / simulated): "
+            f"{_md_inline(measured_peak_text, api_key)} / "
+            f"{_md_inline(simulated_peak_text, api_key)}"
+        )
+        steps = payload.get("steps")
+        lines.extend(
+            [
+                "",
+                "## Concurrency Ladder",
+                "",
+                "| Concurrency | MEASURED tok/s | SIMULATED CB tok/s "
+                "| MEASURED TTFT P95 (ms) | SIMULATED TTFT P95 (ms) "
+                "| MEASURED TPOT P50 (ms) | SIMULATED TPOT P50 (ms) |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        if not isinstance(steps, list) or not steps:
+            lines.append("| - | - | - | - | - | - | - |")
+            return
+        for item in steps:
+            if not isinstance(item, dict):
+                continue
+            raw_cb = item.get("simulated_cb")
+            sim_cb = raw_cb if isinstance(raw_cb, dict) else None
+            row = [
+                _md_cell(item.get("concurrency", "-"), api_key),
+                _md_cell(_format_optional(item.get("measured_tok_s")), api_key),
+                _md_cell(
+                    _format_optional(sim_cb.get("output_tokens_per_sec") if sim_cb else None),
+                    api_key,
+                ),
+                _md_cell(_format_optional(item.get("measured_ttft_p95_ms")), api_key),
+                _md_cell(
+                    _format_optional(sim_cb.get("ttft_p95_ms") if sim_cb else None),
+                    api_key,
+                ),
+                _md_cell(_format_optional(item.get("measured_tpot_p50_ms")), api_key),
+                _md_cell(
+                    _format_optional(sim_cb.get("tpot_p50_ms") if sim_cb else None),
+                    api_key,
+                ),
+            ]
+            lines.append("| " + " | ".join(row) + " |")
+        return
+
+    deltas = payload.get("deltas")
+    lines.extend(
+        [
+            "",
+            "## Deltas",
+            "",
+            "| Metric | MEASURED | SIMULATED | Abs Diff | Rel Error (%) |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    if not isinstance(deltas, list) or not deltas:
+        lines.append("| - | - | - | - | - |")
+        return
+    for item in deltas:
+        if not isinstance(item, dict):
+            continue
+        row = [
+            _md_cell(item.get("metric", "-"), api_key),
+            _md_cell(_format_optional(item.get("measured")), api_key),
+            _md_cell(_format_optional(item.get("simulated")), api_key),
+            _md_cell(_format_optional(item.get("abs_diff")), api_key),
+            _md_cell(_format_optional(item.get("rel_error_pct")), api_key),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+
+
 def render_github_summary(
     summary: CiGateSummary,
     payload: dict[str, Any],
@@ -535,6 +759,8 @@ def render_github_summary(
         _append_suite_markdown(lines, payload, api_key)
     elif summary.kind == "sweep":
         _append_sweep_markdown(lines, payload, api_key)
+    elif summary.kind == "parity":
+        _append_parity_markdown(lines, payload, api_key)
     else:
         _append_compare_markdown(lines, payload, api_key)
 

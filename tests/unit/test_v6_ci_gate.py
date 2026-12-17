@@ -20,11 +20,17 @@ from infer_bench.schemas import (
     CiGateSummary,
     CompareResult,
     LatencyStats,
+    ParityMetricDelta,
+    ParityReport,
+    ParityRules,
+    ParityStepComparison,
+    SimSummarySnapshot,
     SuiteCaseResult,
     SuiteReport,
     SweepReport,
     SweepSloRules,
     SweepStepResult,
+    TraceProvenance,
 )
 
 pytestmark = pytest.mark.v6_ci_gate
@@ -433,3 +439,210 @@ def test_export_ci_gate_rejects_invalid_json_and_unknown_payload(tmp_path: Path)
     unknown.write_text('{"unknown": 1}', encoding="utf-8")
     with pytest.raises(ValueError):
         export_ci_gate(unknown)
+
+
+def _sim_snapshot(
+    *,
+    strategy: str = "continuous-batching",
+    tok_s: float = 110.0,
+) -> SimSummarySnapshot:
+    return SimSummarySnapshot(
+        strategy=strategy,
+        simulated=True,
+        cost_model_version="measured-m5-q4-0.5b",
+        total_requests=2,
+        completed_requests=2,
+        makespan_ms=100.0,
+        rps=20.0,
+        output_tokens_per_sec=tok_s,
+        ttft_p50_ms=10.0,
+        ttft_p95_ms=15.0,
+        tpot_p50_ms=4.0,
+        tpot_p95_ms=5.0,
+        e2e_p95_ms=50.0,
+    )
+
+
+def _parity_single_payload(*, passed: bool, secret: str = "") -> dict[str, Any]:
+    suffix = f"-{secret}" if secret else ""
+    deltas = [
+        ParityMetricDelta("makespan_ms", 100.0, 105.0, 5.0, 5.0),
+        ParityMetricDelta("ttft_p95_ms", 10.0, 15.0, 5.0, 50.0),
+    ]
+    failures = (
+        []
+        if passed
+        else [f"ttft_p95_ms: relative error 50.000% exceeds limit ±15% {secret}".strip()]
+    )
+    return ParityReport(
+        schema_version="1.0",
+        kind="single",
+        title=f"single-parity|pipe{suffix}",
+        measured_source="measured",
+        simulated_source="llm_server",
+        cost_model_version="measured-m5-q4-0.5b",
+        provenance=TraceProvenance(model=f"qwen{suffix}"),
+        passed=passed,
+        rules=ParityRules(max_ttft_p95_err_pct=15.0),
+        measured_report=_report(scenario=f"real{suffix}"),
+        simulated_cb=_sim_snapshot(),
+        simulated_fcfs=_sim_snapshot(strategy="fcfs", tok_s=90.0),
+        deltas=deltas,
+        failures=failures,
+    ).to_dict()
+
+
+def _parity_ladder_payload(*, passed: bool, secret: str = "") -> dict[str, Any]:
+    suffix = f"-{secret}" if secret else ""
+    steps = [
+        ParityStepComparison(
+            concurrency=1,
+            measured_rps=4.0,
+            measured_tok_s=200.0,
+            measured_ttft_p50_ms=18.0,
+            measured_ttft_p95_ms=25.0,
+            measured_tpot_p50_ms=4.5,
+            measured_e2e_p95_ms=300.0,
+            simulated_cb=_sim_snapshot(tok_s=205.0),
+            deltas=[
+                ParityMetricDelta("output_tokens_per_sec", 200.0, 205.0, 5.0, 2.5),
+                ParityMetricDelta("ttft_p95_ms", 25.0, 24.0, -1.0, -4.0),
+            ],
+        ),
+        ParityStepComparison(
+            concurrency=4,
+            measured_rps=8.0,
+            measured_tok_s=450.0,
+            measured_ttft_p50_ms=80.0,
+            measured_ttft_p95_ms=95.0,
+            measured_tpot_p50_ms=7.0,
+            measured_e2e_p95_ms=520.0,
+            simulated_cb=_sim_snapshot(tok_s=650.0),
+            deltas=[
+                ParityMetricDelta("output_tokens_per_sec", 450.0, 650.0, 200.0, 44.444),
+                ParityMetricDelta("ttft_p95_ms", 95.0, 60.0, -35.0, -36.842),
+            ],
+        ),
+    ]
+    failures = (
+        []
+        if passed
+        else [
+            (
+                "concurrency 4: output_tokens_per_sec: "
+                f"relative error 44.444% exceeds limit ±20% {secret}"
+            ).strip(),
+            "concurrency 4: ttft_p95_ms: relative error -36.842% exceeds limit ±20%",
+        ]
+    )
+    return ParityReport(
+        schema_version="1.0",
+        kind="ladder",
+        title=f"ladder-parity|pipe{suffix}",
+        measured_source="measured",
+        simulated_source="llm_server",
+        cost_model_version="measured-m5-q4-0.5b",
+        provenance=TraceProvenance(model=f"qwen{suffix}"),
+        passed=passed,
+        rules=ParityRules(max_throughput_err_pct=20.0, max_ttft_p95_err_pct=20.0),
+        steps=steps,
+        measured_peak_concurrency=4,
+        simulated_peak_concurrency=4,
+        failures=failures,
+    ).to_dict()
+
+
+def test_evaluate_ci_gate_parity_single_and_ladder_pass_and_fail(tmp_path: Path) -> None:
+    single_pass = _parity_single_payload(passed=True)
+    summary_single_pass = evaluate_ci_gate(single_pass)
+    assert summary_single_pass.kind == "parity"
+    assert summary_single_pass.passed is True
+    assert summary_single_pass.total_checks == 2
+    assert summary_single_pass.failed_checks == 0
+    assert summary_single_pass.failures == []
+
+    single_fail = _parity_single_payload(passed=False, secret=SECRET)
+    summary_single_fail = evaluate_ci_gate(single_fail, api_key=SECRET)
+    assert summary_single_fail.kind == "parity"
+    assert summary_single_fail.passed is False
+    assert summary_single_fail.total_checks == 2
+    assert summary_single_fail.failed_checks == 1
+    assert SECRET not in summary_single_fail.title
+    assert SECRET not in json.dumps(summary_single_fail.failures)
+
+    ladder_fail = _parity_ladder_payload(passed=False, secret=SECRET)
+    ladder_fail["title"] = f"ladder\x00-{SECRET}"
+    ladder_summary = evaluate_ci_gate(ladder_fail, api_key=SECRET)
+    assert ladder_summary.kind == "parity"
+    assert ladder_summary.passed is False
+    assert ladder_summary.total_checks == 4
+    assert ladder_summary.failed_checks == 2
+    assert SECRET not in ladder_summary.title
+    assert "\x00" not in ladder_summary.title
+
+    xml_text = render_junit_xml(ladder_summary, ladder_fail, api_key=SECRET)
+    assert SECRET not in xml_text
+    root = ET.fromstring(xml_text)
+    assert root.attrib["tests"] == "4"
+    assert root.attrib["failures"] == "2"
+    testcases = root.findall("testcase")
+    assert [case.attrib["name"] for case in testcases] == [
+        "concurrency 1 / output_tokens_per_sec",
+        "concurrency 1 / ttft_p95_ms",
+        "concurrency 4 / output_tokens_per_sec",
+        "concurrency 4 / ttft_p95_ms",
+    ]
+    assert testcases[2].find("failure") is not None
+    assert testcases[3].find("failure") is not None
+
+    md_text = render_github_summary(ladder_summary, ladder_fail, api_key=SECRET)
+    assert "**Status:** FAIL" in md_text
+    assert "- Mode: ladder" in md_text
+    assert "- Labels: MEASURED (measured) vs SIMULATED (llm_server)" in md_text
+    assert "- Cost model: measured-m5-q4-0.5b" in md_text
+    assert "- Peak concurrency (measured / simulated): 4 / 4" in md_text
+    assert "## Concurrency Ladder" in md_text
+    assert SECRET not in md_text
+
+    single_md = render_github_summary(summary_single_fail, single_fail, api_key=SECRET)
+    assert "- Mode: single" in single_md
+    assert "## Deltas" in single_md
+    assert SECRET not in single_md
+
+    in_path = tmp_path / "parity.json"
+    junit_path = tmp_path / "parity.xml"
+    md_path = tmp_path / "parity.md"
+    in_path.write_text(json.dumps(ladder_fail), encoding="utf-8")
+    exported = export_ci_gate(
+        in_path,
+        junit_out=junit_path,
+        markdown_out=md_path,
+        api_key=SECRET,
+    )
+    assert exported.kind == "parity"
+    assert exported.junit_xml_path == str(junit_path)
+    assert exported.markdown_path == str(md_path)
+    assert SECRET not in junit_path.read_text(encoding="utf-8")
+    assert SECRET not in md_path.read_text(encoding="utf-8")
+
+
+def test_evaluate_ci_gate_rejects_malformed_or_ambiguous_parity_payloads() -> None:
+    blank_cost = _parity_single_payload(passed=True)
+    blank_cost["cost_model_version"] = "   "
+    with pytest.raises(ValueError, match="non-empty"):
+        evaluate_ci_gate(blank_cost)
+
+    fake_sim = _parity_single_payload(passed=True)
+    fake_sim["simulated_cb"]["simulated"] = False
+    with pytest.raises(ValueError, match="invalid parity payload"):
+        evaluate_ci_gate(fake_sim)
+
+    parity_and_suite = _parity_single_payload(passed=True)
+    parity_and_suite["results"] = []
+    with pytest.raises(ValueError, match="both parity and suite"):
+        evaluate_ci_gate(parity_and_suite)
+
+    parity_and_sweep = _parity_ladder_payload(passed=True)
+    parity_and_sweep["concurrencies"] = [1, 4]
+    with pytest.raises(ValueError, match="both parity and sweep"):
+        evaluate_ci_gate(parity_and_sweep)

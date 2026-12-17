@@ -251,7 +251,7 @@ infer-bench sweep --scenario <path.yaml> --target <base_url> --concurrencies <c1
   - 按 `ParityRules` 判定 `abs(rel_error_pct) <= limit`（当启用某项门禁但实测或模拟值为 `None` 或分母 `<= 0` 时 fail-closed 判失败）。
 - `build_ladder_parity_report(step_traces, step_sim_runs, *, title=None, rules=None) -> ParityReport`：
   - 汇总多并发阶梯（升序）Real vs Sim 对比，定位 `measured_peak_concurrency` 与 `simulated_peak_concurrency`，量化真实饱和拐点相对模拟天花板的偏移。
-- `render_parity_markdown(report, *, api_key=None) -> str` 与 `write_parity_artifacts(report, out_dir, *, api_key=None)`：写出 `parity.json` 与 `parity.md`，显式标明 `MEASURED` vs `SIMULATED` 与口径说明，全量脱敏 `api_key`。
+- `render_parity_markdown(report, *, api_key=None) -> str` 与 `write_parity_artifacts(report, out_dir, *, api_key=None)`：写出 `parity.json` 与 `parity.md`，显式标明 `MEASURED` vs `SIMULATED` 与口径说明，全量脱敏 `api_key`。`ci_gate.py` / `infer-bench ci-gate` 亦支持直接消费 `ParityReport`（`parity.json`）产物导出 JUnit XML 与 GitHub Actions Markdown 摘要。
 - `scripts/v7_sim_parity_audit.py [--json-out <path>]`：4 项离线确定性对抗审计（`missing_token_counts_fail_closed`、`simulated_label_enforcement`、`parity_math_and_gate_invariants`、`secret_redaction_audit`），退出码 `0`/`2`/`1`。
 
 ### 12.5 V7C Real vs Sim 离线可视化契约（`parity_dashboard.py`）

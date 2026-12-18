@@ -11,8 +11,8 @@
 | `E2E` | 发出请求至收到 `data: [DONE]` 终止帧的总耗时（ms） |
 | 吞吐（goodput） | `rps = completed_requests / duration_s`、`output_tokens_per_sec = total_output_tokens / duration_s`；开启 `include_usage` 时优先采用 `usage.completion_tokens` |
 | 错误隔离硬规则 | 非 `2xx`、超时、断流（未收到 `[DONE]`）、非法 JSON / 畸形帧均记为 `ok=False`，只计入 `failed_requests`、`error_rate` 与 `errors`，绝不污染 `ttft_ms` / `itl_ms` / `e2e_ms` 分位数 |
-| 退出码 `0` | 执行成功；门禁类命令（`compare` / `suite` / `sweep` / `ci-gate`）满足全部 SLO 条件 |
-| 退出码 `2` | 门禁失败（`compare` 回归超限、`suite` 存在单元失败或回归、`sweep` 无安全并发阶梯、`ci-gate` 判定 `passed=False`）；相关产物仍会写出 |
+| 退出码 `0` | 执行成功；门禁类命令（`compare` / `suite` / `sweep` / `parity` / `parity-ladder` / `calibrate` / `ci-gate`）满足全部 SLO / 校准 / 对账条件 |
+| 退出码 `2` | 门禁失败（`compare` 回归超限、`suite` 存在单元失败或回归、`sweep` 无安全并发阶梯、`parity`/`parity-ladder`/`calibrate` 偏差超限、`ci-gate` 判定 `passed=False`）；相关产物仍会写出 |
 | 退出码 `1` | 参数错误、配置/文件非法、显式指定引擎不可用、输出目录不可写等运行时错误（单行 stderr 报错，不输出 traceback） |
 
 ## 环境准备与引擎检查
@@ -37,7 +37,7 @@ make -C engines/cpp
 make -C engines/cpp test   # 运行 ASan/UBSan 单元测试
 ```
 
-基础代码与测试自检：
+基础代码与测试自检（完整 CI 矩阵见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：
 
 ```bash
 uv run ruff check .
@@ -122,6 +122,8 @@ uv run infer-bench ci-gate \
 
 ## CLI 子命令速查
 
+全局选项：`infer-bench --version` / `-V` 查看当前版本。共提供 14 个子命令：
+
 | 子命令 | 用途 | 关键参数 | 退出码 |
 |---|---|---|---|
 | `engines` | 查看 `python` / `rust` / `cpp` 可用状态、模式与路径 | `[--json]` | `0` / `1` |
@@ -129,14 +131,17 @@ uv run infer-bench ci-gate \
 | `profile` | 管理本机受保护的目标连接配置（`~/.config/infer-bench/profiles.yaml`，权限 `0600`） | `set <name> --target [--api-key\|--api-key-env\|--no-api-key] [--header]` / `list [--json]` / `delete <name>` | `0` / `1` |
 | `probe` | 探测真实 OpenAI 兼容或 `llama-server` 目标（`/v1/models` + 可选 `/health`、`/slots`） | `[--profile] [--target] [--api-key\|--api-key-env] [--timeout] [--header "K: V"] [--json]` | `0` / `1` |
 | `run` | 按 YAML 场景压测目标服务并写出 `BenchmarkReport` JSON（支持真实 JSONL 数据集与逐请求 Trace） | `--scenario [--profile] [--target] --out [--api-key\|--api-key-env] [--engine] [--dataset] [--trace-out] [--temperature] [--cache-prompt\|--no-cache-prompt]` | `0` / `1` |
-| `compare` | 对比基线与候选 JSON 报告并做相对 SLO 回归门禁 | `baseline candidate [--max-ttft-p95-pct] [--max-itl-p95-pct] [--max-throughput-drop-pct] [--max-error-rate]` | `0` / `2` / `1` |
-| `suite` | 按 YAML 矩阵编排多引擎 × 多场景 × 多轮中位数与可选基线门禁，输出 `summary.json` 与 `report.md` | `--config --out-dir [--target] [--api-key]` | `0` / `2` / `1` |
-| `sweep` | 按递增并发阶梯压测，评估绝对 SLO 上限并定位 `max_safe_concurrency` 与 `peak_safe_tok_s` | `--scenario --target --concurrencies --out-dir [--engine] [--engine-bin] [--api-key] [--max-ttft-p95-ms] [--max-itl-p95-ms] [--max-e2e-p95-ms] [--max-error-rate] [--stop-on-violation]` | `0` / `2` / `1` |
+| `compare` | 对比基线与候选 JSON 报告并做相对 SLO 回归门禁（可导出供 `ci-gate` 消费的 JSON） | `baseline candidate [--max-ttft-p95-pct] [--max-itl-p95-pct] [--max-throughput-drop-pct] [--max-error-rate] [--json-out]` | `0` / `2` / `1` |
+| `suite` | 按 YAML 矩阵编排多引擎 × 多场景 × 多轮中位数与可选基线门禁，输出 `summary.json` 与 `report.md` | `--config --out-dir [--profile] [--target] [--api-key\|--api-key-env]` | `0` / `2` / `1` |
+| `sweep` | 按递增并发阶梯压测，评估绝对 SLO 上限并定位 `max_safe_concurrency` 与 `peak_safe_tok_s` | `--scenario --concurrencies --out-dir [--engine] [--engine-bin] [--profile] [--target] [--api-key\|--api-key-env] [--max-ttft-p95-ms] [--max-itl-p95-ms] [--max-e2e-p95-ms] [--max-error-rate] [--stop-on-violation]` | `0` / `2` / `1` |
+| `ladder` | 按并发阶梯采集真实逐请求 `BenchmarkTrace`，落盘 `manifest.json` 供 `parity-ladder` / `calibrate` 消费 | `--scenario --concurrencies --out-dir [--profile] [--target] [--api-key\|--api-key-env] [--dataset] [--temperature] [--cache-prompt\|--no-cache-prompt] [--ttft-mode]` | `0` / `1` |
 | `parity` | 将真实压测 Trace 喂给 `llm_server` 无头模拟器回放，生成 Real vs Sim 对账报告与可选 HTML 战报 | `(--trace \| --step c=trace.json...) --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
 | `parity-ladder` | 直接读取 V8 阶梯 `manifest.json`，一键完成全档回放、Real vs Sim 对账与可选 HTML 战报 | `--manifest --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
 | `calibrate` | 基于实测阶梯 `manifest.json` 进行留出隔离 Cost Model 校准，产出 `calibration.json`/`calibration.md`/TS Profile 片段与可选 HTML 战报 | `--manifest --llm-server-dir --out-dir (--base-cost \| --base-cost-json) [--base-profile] [--holdout] [--max-evaluations] [--html-out] [--api-key]` | `0` / `2` / `1` |
 | `report` | 将 `run` / `suite` / `sweep` / `parity` / `calibration` JSON 渲染为零外链单文件 HTML5 + 内联 SVG 战报 | `--input --out [--trace] [--title] [--api-key]` | `0` / `1` |
 | `ci-gate` | 解析 `compare` / `suite` / `sweep` / `parity` JSON，导出 JUnit XML 与 GitHub Actions Markdown 摘要 | `--input [--junit-out] [--markdown-out] [--api-key] [--json]` | `0` / `2` / `1` |
+
+> 说明：`parity` / `parity-ladder` / `calibrate` 需通过 `--llm-server-dir` 指向本机 `llm_server` 仓库；其余 11 个子命令均零外部仓库依赖，可独立交付运行。
 
 ### 内置压测与红队脚本
 
@@ -202,6 +207,8 @@ uv run infer-bench sweep \
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构图、目录与模块职责、核心设计机制（多引擎发现、SSE 字节流解析与错误隔离、`dataset.py`、`real_target`/`parity`/`profiles`、V8 闭环校准）与 v0 → v8 演进速览。
 - [SPEC.md](SPEC.md)：各版本锁定需求规格、CLI 契约、数据结构与 Non-goals。
 - [AGENTS.md](AGENTS.md)：多 Agent 协作角色分工与 6 条不可违背铁律。
+- [CHANGELOG.md](CHANGELOG.md)：`v0.1.0` 变更摘要与交付清单。
+- [LICENSE](LICENSE)：MIT 开源许可证。
 - [tasks/README.md](tasks/README.md)：历史任务看板、盲赛成绩单与并行交付记录。
 
 ## 多 Agent 协作：Herdr + `pi` / `claude` 派单流程

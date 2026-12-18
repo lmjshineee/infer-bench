@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from infer_bench import (
+    __version__,
     calibrator,
     cli,
     dashboard,
@@ -792,3 +793,12 @@ async def test_cli_ladder_and_help_text(
     traces = ladder_runner.load_ladder_traces(manifest_path)
     assert list(traces.keys()) == [1, 2]
     assert all(len(t.requests) == 2 for t in traces.values())
+
+
+def test_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    for flag in ("--version", "-V"):
+        with pytest.raises(SystemExit) as exc:
+            cli.build_parser().parse_args([flag])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out.strip()
+        assert out == f"infer-bench {__version__}"

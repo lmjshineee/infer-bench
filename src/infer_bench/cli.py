@@ -11,7 +11,8 @@ Exit-code contract:
 * ``1`` -- runtime/usage problem: bad arguments, missing file, invalid JSON or an invalid
   report field. These are always reported as a one-line message on stderr, never as an
   uncaught traceback.
-* ``2`` -- ``compare`` only: at least one SLO gate regressed.
+* ``2`` -- SLO/parity/calibration/CI gate failure on ``compare``, ``suite``, ``sweep``, ``parity``,
+  ``parity-ladder``, ``calibrate``, or ``ci-gate``.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from typing import NoReturn
 
 import yaml
 
+from infer_bench import __version__
 from infer_bench._redaction import redact_text, redact_value
 from infer_bench.calibration_dashboard import detect_calibration_report, write_calibration_html
 from infer_bench.calibrator import (
@@ -194,6 +196,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(
         prog="infer-bench",
         description="Load-test an OpenAI-compatible streaming endpoint and gate SLO regressions.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(
         dest="command",

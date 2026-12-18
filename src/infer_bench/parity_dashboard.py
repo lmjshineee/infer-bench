@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.schemas import (
     BenchmarkTrace,
     ParityMetricDelta,
@@ -267,13 +268,7 @@ def _table(
 
 
 def _redact(text: str, api_key: str | None) -> str:
-    if not api_key:
-        return text
-    redacted = text
-    escaped = html.escape(api_key, quote=True)
-    if escaped != api_key:
-        redacted = redacted.replace(escaped, "***")
-    return redacted.replace(api_key, "***")
+    return redact_text(text, api_key)
 
 
 def _snapshot_value(
@@ -618,8 +613,11 @@ def _share_bar_svg(
 # --------------------------------------------------------------------------- provenance
 
 
-def _provenance_rows(provenance: TraceProvenance) -> list[list[str]]:
-    server_args = json.dumps(provenance.server_args, sort_keys=True, default=str)
+def _provenance_rows(
+    provenance: TraceProvenance, api_key: str | None = None
+) -> list[list[str]]:
+    safe_args = redact_value(provenance.server_args, api_key)
+    server_args = redact_text(json.dumps(safe_args, sort_keys=True, default=str), api_key)
     rows = [
         ["Source", _esc(provenance.source)],
         ["Runtime", _esc(provenance.runtime)],
@@ -1260,7 +1258,7 @@ def render_parity_html(
     meta = _render_header_meta(report)
     provenance_section = _section(
         "Provenance and model traceability",
-        _table(["Field", "Value"], _provenance_rows(report.provenance)),
+        _table(["Field", "Value"], _provenance_rows(report.provenance, api_key)),
     )
     if report.kind == "single":
         body = _render_single(report)

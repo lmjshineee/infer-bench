@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import random
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,7 @@ from infer_bench.schemas import ScenarioConfig
 MIN_SHARED_PREFIX_CHARS = 64
 
 _PROMPT_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+_MASK64 = 0xFFFFFFFFFFFFFFFF
 
 _KNOWN_FIELDS = frozenset(item.name for item in fields(ScenarioConfig))
 
@@ -34,7 +34,10 @@ def _as_int(key: str, value: Any) -> int:
 def _as_float(key: str, value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"scenario field '{key}' must be a number, got {value!r}")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"scenario field '{key}' must be a finite number, got {value!r}")
+    return result
 
 
 def _as_str(key: str, value: Any) -> str:
@@ -138,7 +141,10 @@ def _validate(scenario: ScenarioConfig) -> None:
         raise ValueError(f"num_requests must be > 0, got {scenario.num_requests}")
     if scenario.max_concurrency <= 0:
         raise ValueError(f"max_concurrency must be > 0, got {scenario.max_concurrency}")
-    if not 0.0 <= scenario.shared_prefix_ratio <= 1.0:
+    if (
+        not math.isfinite(scenario.shared_prefix_ratio)
+        or not 0.0 <= scenario.shared_prefix_ratio <= 1.0
+    ):
         raise ValueError(
             f"shared_prefix_ratio must be within [0.0, 1.0], got {scenario.shared_prefix_ratio}"
         )
@@ -146,11 +152,14 @@ def _validate(scenario: ScenarioConfig) -> None:
         raise ValueError(f"prompt_chars must be > 0, got {scenario.prompt_chars}")
     if scenario.max_tokens <= 0:
         raise ValueError(f"max_tokens must be > 0, got {scenario.max_tokens}")
-    if scenario.timeout_s <= 0:
-        raise ValueError(f"timeout_s must be > 0, got {scenario.timeout_s}")
-    if scenario.arrival_rate_rps is not None and scenario.arrival_rate_rps <= 0:
+    if not math.isfinite(scenario.timeout_s) or scenario.timeout_s <= 0:
+        raise ValueError(f"timeout_s must be a finite number > 0, got {scenario.timeout_s}")
+    if scenario.arrival_rate_rps is not None and (
+        not math.isfinite(scenario.arrival_rate_rps) or scenario.arrival_rate_rps <= 0
+    ):
         raise ValueError(
-            f"arrival_rate_rps must be > 0 when set, got {scenario.arrival_rate_rps}"
+            "arrival_rate_rps must be a finite number > 0 when set, "
+            f"got {scenario.arrival_rate_rps}"
         )
     if isinstance(scenario.warmup_requests, bool) or scenario.warmup_requests < 0:
         raise ValueError(f"warmup_requests must be >= 0, got {scenario.warmup_requests}")
@@ -162,10 +171,36 @@ def _validate(scenario: ScenarioConfig) -> None:
 # --------------------------------------------------------------------------- prompts
 
 
-def _random_text(rng: random.Random, length: int) -> str:
+class _SplitMix64:
+    """Deterministic 64-bit SplitMix64 PRNG shared across Python, Rust, and C++."""
+
+    __slots__ = ("_state",)
+
+    def __init__(self, seed: int) -> None:
+        self._state = seed & _MASK64
+
+    def next_u64(self) -> int:
+        self._state = (self._state + 0x9E3779B97F4A7C15) & _MASK64
+        z = self._state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+        return z ^ (z >> 31)
+
+    def below(self, bound: int) -> int:
+        if bound <= 1:
+            return 0
+        limit = _MASK64 - (_MASK64 % bound)
+        while True:
+            value = self.next_u64()
+            if value < limit:
+                return value % bound
+
+
+def _random_text(rng: _SplitMix64, length: int) -> str:
     if length <= 0:
         return ""
-    return "".join(rng.choices(_PROMPT_ALPHABET, k=length))
+    alphabet_len = len(_PROMPT_ALPHABET)
+    return "".join(_PROMPT_ALPHABET[rng.below(alphabet_len)] for _ in range(length))
 
 
 def generate_prompts(scenario: ScenarioConfig) -> list[str]:
@@ -190,7 +225,7 @@ def generate_prompts(scenario: ScenarioConfig) -> list[str]:
             f"shared_prefix_ratio must be within [0.0, 1.0], got {scenario.shared_prefix_ratio}"
         )
 
-    rng = random.Random(scenario.seed)
+    rng = _SplitMix64(scenario.seed)
     total_chars = max(scenario.prompt_chars, MIN_SHARED_PREFIX_CHARS)
     prefix_len = max(MIN_SHARED_PREFIX_CHARS, total_chars // 2)
     tail_len = total_chars - prefix_len
@@ -217,7 +252,7 @@ def generate_warmup_prompts(scenario: ScenarioConfig) -> list[str]:
         raise ValueError(f"warmup_requests must be >= 0, got {scenario.warmup_requests}")
     if scenario.warmup_requests == 0:
         return []
-    rng = random.Random(scenario.seed ^ 0x5A5A5A5A)
+    rng = _SplitMix64((scenario.seed & _MASK64) ^ 0x5A5A5A5A)
     total_chars = max(scenario.prompt_chars, MIN_SHARED_PREFIX_CHARS)
     prompts: list[str] = []
     for index in range(scenario.warmup_requests):

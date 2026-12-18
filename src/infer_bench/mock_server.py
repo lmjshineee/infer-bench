@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import random
 import time
 import uuid
@@ -17,6 +18,7 @@ from infer_bench.schemas import MockConfig
 
 # Guard rail: an absurd max_tokens would keep a mock connection busy for hours.
 _MAX_OUTPUT_TOKENS = 4096
+_MAX_PREFIX_CACHE_ENTRIES = 100_000
 
 _SSE_CONTENT_TYPE = "text/event-stream"
 _SSE_CACHE_CONTROL = "no-cache"
@@ -78,12 +80,62 @@ def _error_response(status: int, message: str, code: str) -> web.Response:
     )
 
 
+def _validate_mock_config(config: MockConfig) -> None:
+    if (
+        isinstance(config.port, bool)
+        or not isinstance(config.port, int)
+        or not 0 <= config.port <= 65535
+    ):
+        raise ValueError(f"MockConfig.port must be an integer in [0, 65535], got {config.port!r}")
+    for field_name in ("ttft_ms", "itl_ms", "prefix_cache_ttft_factor"):
+        raw = getattr(config, field_name)
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, (int, float))
+            or not math.isfinite(float(raw))
+            or float(raw) < 0.0
+        ):
+            raise ValueError(f"MockConfig.{field_name} must be a finite number >= 0, got {raw!r}")
+    if (
+        isinstance(config.default_output_tokens, bool)
+        or not isinstance(config.default_output_tokens, int)
+        or not 1 <= config.default_output_tokens <= _MAX_OUTPUT_TOKENS
+    ):
+        raise ValueError(
+            f"MockConfig.default_output_tokens must be an integer in [1, {_MAX_OUTPUT_TOKENS}], "
+            f"got {config.default_output_tokens!r}"
+        )
+    if isinstance(config.prefix_len, bool) or not isinstance(config.prefix_len, int):
+        raise ValueError(f"MockConfig.prefix_len must be an integer, got {config.prefix_len!r}")
+    if (
+        isinstance(config.fail_rate, bool)
+        or not isinstance(config.fail_rate, (int, float))
+        or not math.isfinite(float(config.fail_rate))
+        or not 0.0 <= float(config.fail_rate) <= 1.0
+    ):
+        raise ValueError(
+            f"MockConfig.fail_rate must be a finite number in [0, 1], got {config.fail_rate!r}"
+        )
+    if config.disconnect_after_tokens is not None and (
+        isinstance(config.disconnect_after_tokens, bool)
+        or not isinstance(config.disconnect_after_tokens, int)
+        or config.disconnect_after_tokens < 0
+    ):
+        raise ValueError(
+            "MockConfig.disconnect_after_tokens must be an integer >= 0 or None, "
+            f"got {config.disconnect_after_tokens!r}"
+        )
+
+
 class MockSSEServer:
     """Async local mock server implementing POST /v1/chat/completions with SSE streaming."""
 
     def __init__(self, config: MockConfig) -> None:
+        _validate_mock_config(config)
         self.config = config
         self._app = web.Application()
+        self._app.router.add_get("/v1/models", self._handle_models)
+        self._app.router.add_get("/health", self._handle_health)
         self._app.router.add_post("/v1/chat/completions", self._handle_chat_completions)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -165,6 +217,14 @@ class MockSSEServer:
 
     # ------------------------------------------------------------------ handlers
 
+    async def _handle_models(self, _request: web.Request) -> web.Response:
+        return web.json_response(
+            {"object": "list", "data": [{"id": "mock-llm", "object": "model"}]}
+        )
+
+    async def _handle_health(self, _request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok"})
+
     async def _handle_chat_completions(self, request: web.Request) -> web.StreamResponse:
         self._stats["requests_total"] += 1
 
@@ -238,7 +298,8 @@ class MockSSEServer:
         if prefix_key in self._seen_prefixes:
             self._stats["prefix_cache_hits"] += 1
             return self.config.ttft_ms * self.config.prefix_cache_ttft_factor
-        self._seen_prefixes.add(prefix_key)
+        if len(self._seen_prefixes) < _MAX_PREFIX_CACHE_ENTRIES:
+            self._seen_prefixes.add(prefix_key)
         return self.config.ttft_ms
 
     # ------------------------------------------------------------------ responses

@@ -27,7 +27,7 @@ use tokio::sync::Semaphore;
 
 use crate::metrics::{aggregate_report, RequestRecord};
 use crate::report::BenchmarkReport;
-use crate::scenario::{generate_prompts, generate_warmup_prompts, ScenarioConfig};
+use crate::scenario::{generate_prompts, generate_warmup_prompts, ScenarioConfig, MAX_TIMEOUT_SECS};
 use crate::sse::{extract_content, extract_usage_completion_tokens, SseDecoder, DONE_SENTINEL};
 
 /// Path appended to the target base URL.
@@ -116,11 +116,17 @@ impl RequestPlan {
             extra.push((header_name, header_value));
         }
 
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri(uri.clone())
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream");
+        let api_key = api_key.filter(|key| !key.is_empty());
+        let has_content_type = extra.iter().any(|(name, _)| name == CONTENT_TYPE);
+        let has_accept = extra.iter().any(|(name, _)| name == ACCEPT);
+
+        let mut builder = Request::builder().method(Method::POST).uri(uri.clone());
+        if !has_content_type {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        if !has_accept {
+            builder = builder.header(ACCEPT, "text/event-stream");
+        }
         // SPEC §8.3: extra headers apply to every warm-up and measured request, but an
         // explicit `--api-key` wins over any case variant of `Authorization`.
         for (name, value) in extra {
@@ -130,6 +136,11 @@ impl RequestPlan {
             builder = builder.header(name, value);
         }
         if let Some(api_key) = api_key {
+            if api_key.contains('\r') || api_key.contains('\n') || api_key.contains('\0') {
+                return Err(RunnerError::InvalidApiKey(
+                    "api_key must not contain CR, LF, or NUL characters".to_owned(),
+                ));
+            }
             let value = format!("Bearer {api_key}");
             // Reject a non-header-safe key up front instead of failing every request.
             HeaderValue::from_str(&value)
@@ -221,10 +232,23 @@ fn validate(scenario: &ScenarioConfig) -> Result<(), RunnerError> {
                 "arrival_rate_rps must be > 0 when set, got {rate}"
             )));
         }
+        let max_offset = (scenario.num_requests.saturating_sub(1) as f64) / rate;
+        if !max_offset.is_finite()
+            || max_offset > MAX_TIMEOUT_SECS
+            || Duration::try_from_secs_f64(max_offset).is_err()
+        {
+            return Err(RunnerError::Config(format!(
+                "arrival_rate_rps {rate} produces an out-of-range schedule"
+            )));
+        }
     }
-    if !scenario.timeout_s.is_finite() || scenario.timeout_s <= 0.0 {
+    if !scenario.timeout_s.is_finite()
+        || scenario.timeout_s <= 0.0
+        || scenario.timeout_s > MAX_TIMEOUT_SECS
+        || Duration::try_from_secs_f64(scenario.timeout_s).is_err()
+    {
         return Err(RunnerError::Config(format!(
-            "timeout_s must be > 0, got {}",
+            "timeout_s must be a finite number in (0, {MAX_TIMEOUT_SECS}], got {}",
             scenario.timeout_s
         )));
     }
@@ -296,10 +320,14 @@ pub async fn run_benchmark(
             // Open-loop pacing: request i is dispatched at i / rps seconds after start.
             // Sleeping here (not in the worker) keeps the schedule accurate even while the
             // semaphore is saturated.
-            let due = started + Duration::from_secs_f64(index as f64 / rate);
-            let now = Instant::now();
-            if due > now {
-                tokio::time::sleep(due - now).await;
+            if let Some(due) = Duration::try_from_secs_f64(index as f64 / rate)
+                .ok()
+                .and_then(|offset| started.checked_add(offset))
+            {
+                let now = Instant::now();
+                if due > now {
+                    tokio::time::sleep(due - now).await;
+                }
             }
         }
         let client = client.clone();
@@ -353,7 +381,8 @@ async fn stream_once(
 ) -> RequestRecord {
     // Read the clock as late as possible: nothing above this line may leak into TTFT.
     let started = Instant::now();
-    let timeout = Duration::from_secs_f64(scenario.timeout_s);
+    let timeout = Duration::try_from_secs_f64(scenario.timeout_s)
+        .unwrap_or_else(|_| Duration::from_secs(86_400 * 365));
     match tokio::time::timeout(timeout, drive(client, request, started)).await {
         Ok(record) => record,
         Err(_elapsed) => RequestRecord::failure("timeout", None),
@@ -435,7 +464,11 @@ async fn drive(
         }
         saw_body = true;
 
-        for payload in decoder.feed(&data) {
+        let payloads = match decoder.try_feed(&data) {
+            Ok(payloads) => payloads,
+            Err(_) => return RequestRecord::failure("invalid_payload", Some(code)),
+        };
+        for payload in payloads {
             if payload == DONE_SENTINEL {
                 done_at = Some(Instant::now());
                 break;
@@ -644,7 +677,23 @@ mod tests {
         let mut bad = scenario();
         bad.timeout_s = f64::NAN;
         assert!(validate(&bad).is_err());
+        let mut extreme_timeout = scenario();
+        extreme_timeout.timeout_s = 1e30;
+        assert!(validate(&extreme_timeout).is_err());
+        let mut extreme_rate = scenario();
+        extreme_rate.arrival_rate_rps = Some(1e-300);
+        assert!(validate(&extreme_rate).is_err());
         assert!(validate(&scenario()).is_ok());
+
+        // Empty api_key is treated as absent, and Content-Type / Accept in extra_headers replace defaults.
+        let uri: Uri = "http://127.0.0.1:1/v1/chat/completions".parse().unwrap();
+        let mut custom = scenario();
+        custom.extra_headers.insert("content-type".to_owned(), "application/custom".to_owned());
+        let plan = RequestPlan::new(&custom, &uri, Some("")).unwrap();
+        assert!(plan.template.headers().get(AUTHORIZATION).is_none());
+        let cts: Vec<&HeaderValue> = plan.template.headers().get_all(CONTENT_TYPE).iter().collect();
+        assert_eq!(cts.len(), 1);
+        assert_eq!(cts[0], "application/custom");
     }
 
     #[tokio::test]

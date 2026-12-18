@@ -895,6 +895,51 @@ void test_extract_usage_validation() {
         UsageStatus::NotPresent);
 }
 
+void test_sse_max_line_cap_and_reset() {
+  infer_bench::sse::Decoder decoder(32);
+  CHECK(decoder.feed_each("data: {\"ok\":1}\n", [](std::string_view) {}));
+  CHECK(!decoder.overflowed());
+  // Unterminated buffer > 32 bytes overflows and clears.
+  const std::string oversized(40, 'a');
+  CHECK(!decoder.feed_each(oversized, [](std::string_view) {}));
+  CHECK(decoder.overflowed());
+  CHECK(decoder.buffered_bytes() == 0);
+  // Subsequent feeds stay failed until reset().
+  CHECK(!decoder.feed_each("data: {\"ok\":2}\n", [](std::string_view) {}));
+  decoder.reset();
+  CHECK(!decoder.overflowed());
+  CHECK(decoder.feed_each("data: {\"ok\":2}\n", [](std::string_view) {}));
+
+  // Single completed line > 32 bytes also overflows.
+  const std::string long_line = "data: " + std::string(33, 'x') + "\n";
+  CHECK(!decoder.feed_each(long_line, [](std::string_view) {}));
+  CHECK(decoder.overflowed());
+}
+
+void test_validate_target_url() {
+  std::string error;
+  CHECK(infer_bench::validate_target_url("http://127.0.0.1:8080", error));
+  CHECK(infer_bench::validate_target_url("https://api.example.com/v1", error));
+  CHECK(!infer_bench::validate_target_url("file:///etc/passwd", error));
+  CHECK(!infer_bench::validate_target_url("ftp://127.0.0.1:21", error));
+  CHECK(!infer_bench::validate_target_url("gopher://127.0.0.1:70", error));
+  CHECK(!infer_bench::validate_target_url("http://", error));
+  CHECK(!infer_bench::validate_target_url("http:///v1", error));
+  CHECK(!infer_bench::validate_target_url(" http://127.0.0.1:8080", error));
+  CHECK(!infer_bench::validate_target_url("", error));
+}
+
+void test_scenario_rejects_nonfinite_and_nul() {
+  infer_bench::ScenarioError error;
+  CHECK(!infer_bench::parse_scenario("name: bad\ntimeout_s: .nan\n", &error).has_value());
+  CHECK(!infer_bench::parse_scenario("name: bad\ntimeout_s: .inf\n", &error).has_value());
+  CHECK(!infer_bench::parse_scenario("name: bad\narrival_rate_rps: .nan\n", &error).has_value());
+  CHECK(!infer_bench::parse_scenario("name: bad\narrival_rate_rps: .inf\n", &error).has_value());
+  CHECK(!infer_bench::parse_scenario(
+             "name: bad\nextra_headers:\n  X-Test: \"abc\\u0000def\"\n", &error)
+             .has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -933,6 +978,9 @@ int main() {
   test_scenario_v3_rejects_bad_input();
   test_generate_warmup_prompts();
   test_extract_usage_validation();
+  test_sse_max_line_cap_and_reset();
+  test_validate_target_url();
+  test_scenario_rejects_nonfinite_and_nul();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

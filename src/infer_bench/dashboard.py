@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import Any, Literal
 
+from infer_bench._redaction import redact_text
 from infer_bench.schemas import (
     BenchmarkReport,
     LatencyStats,
@@ -246,13 +247,7 @@ def _failures_html(items: list[tuple[str, str]]) -> str:
 
 
 def _redact(text: str, api_key: str | None) -> str:
-    if not api_key:
-        return text
-    redacted = text
-    escaped = html.escape(api_key, quote=True)
-    if escaped != api_key:
-        redacted = redacted.replace(escaped, "***")
-    return redacted.replace(api_key, "***")
+    return redact_text(text, api_key)
 
 
 # --------------------------------------------------------------------------- SVG charts
@@ -498,7 +493,7 @@ def _bar_chart_svg(
             bar_x = band_x + band * 0.11 + gindex * slot
             bar_w = max(slot * 0.86, 1.0)
             color = _PALETTE[gindex % len(_PALETTE)]
-            if value is not None and math.isfinite(value) and value > 0:
+            if value is not None and math.isfinite(value) and value >= 0:
                 bar_y = _y(value)
                 bar_h = max(top + plot_h - bar_y, 0.5)
                 parts.append(
@@ -764,7 +759,9 @@ def _render_suite(report: SuiteReport) -> tuple[str, str]:
     failure_items = [
         (f"{result.case} / {result.engine}", message)
         for result in report.results
-        for message in result.failures
+        for message in (
+            result.failures or (result.compare.failures if result.compare is not None else [])
+        )
     ]
 
     body = "".join(

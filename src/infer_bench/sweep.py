@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.engines import (
     EngineExecutionError,
     EngineUnavailableError,
@@ -31,24 +32,11 @@ _OPTIONAL_RULE_FIELDS = ("max_ttft_p95_ms", "max_itl_p95_ms", "max_e2e_p95_ms")
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
-    return text.replace(secret, "***") if secret else text
+    return redact_text(text, secret)
 
 
 def _redact_value(value: Any, secret: str | None) -> Any:
-    if not secret:
-        return value
-    if isinstance(value, str):
-        return value.replace(secret, "***")
-    if isinstance(value, list):
-        return [_redact_value(item, secret) for item in value]
-    if isinstance(value, dict):
-        return {
-            (key.replace(secret, "***") if isinstance(key, str) else key): _redact_value(
-                item, secret
-            )
-            for key, item in value.items()
-        }
-    return value
+    return redact_value(value, secret)
 
 
 def _ensure_writable_directory(path: Path) -> None:
@@ -139,7 +127,12 @@ def parse_concurrencies(raw: str) -> list[int]:
 def evaluate_step_slo(report: BenchmarkReport, rules: SweepSloRules) -> list[str]:
     """Return all absolute SLO violations for one step report (empty list means PASS)."""
     failures: list[str] = []
-    if report.error_rate > rules.max_error_rate:
+    if not math.isfinite(report.error_rate):
+        failures.append(
+            f"error_rate is non-finite ({report.error_rate}); "
+            f"max_error_rate {rules.max_error_rate:.4f} cannot be verified (fail-closed)"
+        )
+    elif report.error_rate > rules.max_error_rate:
         failures.append(
             f"error_rate {report.error_rate:.4f} > max_error_rate {rules.max_error_rate:.4f}"
         )
@@ -155,6 +148,11 @@ def evaluate_step_slo(report: BenchmarkReport, rules: SweepSloRules) -> list[str
         if stats is None:
             failures.append(
                 f"{name}.p95 is unavailable; limit {limit:.2f} ms cannot be verified "
+                "(fail-closed)"
+            )
+        elif not math.isfinite(stats.p95):
+            failures.append(
+                f"{name}.p95 is non-finite ({stats.p95}); limit {limit:.2f} ms cannot be verified "
                 "(fail-closed)"
             )
         elif stats.p95 > limit:
@@ -302,7 +300,7 @@ def run_sweep(
     )
     markdown_payload = _redact_secret(render_sweep_markdown(report), api_key)
     markdown_path.write_text(markdown_payload, encoding="utf-8")
-    return report
+    return SweepReport.from_dict(summary_payload) if api_key else report
 
 
 def _escape_table_cell(value: str) -> str:

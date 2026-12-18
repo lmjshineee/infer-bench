@@ -42,6 +42,7 @@
 #include "report.hpp"
 #include "shard.hpp"
 #include "sse.hpp"
+#include "url.hpp"
 
 namespace infer_bench {
 namespace {
@@ -93,58 +94,68 @@ std::size_t write_callback(char* data, std::size_t size, std::size_t count, void
   }
   transfer->saw_body = true;
 
-  // `feed_each` hands out zero-copy views; staying inside the callback avoids allocating
-  // a string per SSE frame on the hot path.
-  bool aborted = false;
-  transfer->decoder.feed_each(std::string_view(data, total), [&](std::string_view payload) {
-    if (aborted || transfer->done_seen) {
-      return;
-    }
-    if (payload == sse::kDoneSentinel) {
-      transfer->done_seen = true;
-      transfer->done_at = Clock::now();
-      return;
-    }
-    json::ParseError parse_error;
-    const auto event = json::parse(payload, &parse_error);
-    if (!event.has_value()) {
-      transfer->error = Transfer::LocalError::InvalidJson;
-      aborted = true;
-      return;
-    }
-    const sse::Content content = sse::extract_content(*event);
-    if (content.status == sse::ContentStatus::ShapeError) {
+  try {
+    // `feed_each` hands out zero-copy views; staying inside the callback avoids allocating
+    // a string per SSE frame on the hot path.
+    bool aborted = false;
+    const bool ok =
+        transfer->decoder.feed_each(std::string_view(data, total), [&](std::string_view payload) {
+          if (aborted || transfer->done_seen) {
+            return;
+          }
+          if (payload == sse::kDoneSentinel) {
+            transfer->done_seen = true;
+            transfer->done_at = Clock::now();
+            return;
+          }
+          json::ParseError parse_error;
+          const auto event = json::parse(payload, &parse_error);
+          if (!event.has_value()) {
+            transfer->error = Transfer::LocalError::InvalidJson;
+            aborted = true;
+            return;
+          }
+          const sse::Content content = sse::extract_content(*event);
+          if (content.status == sse::ContentStatus::ShapeError) {
+            transfer->error = Transfer::LocalError::InvalidPayload;
+            aborted = true;
+            return;
+          }
+          const sse::Usage usage = sse::extract_usage(*event);
+          if (usage.status == sse::UsageStatus::Invalid) {
+            transfer->error = Transfer::LocalError::InvalidPayload;
+            aborted = true;
+            return;
+          }
+          if (usage.status == sse::UsageStatus::ValidTokens) {
+            transfer->has_usage_tokens = true;
+            transfer->usage_completion_tokens = usage.completion_tokens;
+          }
+          if (!content.has_token()) {
+            return;
+          }
+          const Clock::time_point token_at = Clock::now();
+          if (!transfer->first_token_seen) {
+            transfer->first_token_seen = true;
+            transfer->first_token_at = token_at;
+          } else {
+            transfer->itl_ms.push_back(elapsed_ms(transfer->last_token_at, token_at));
+          }
+          transfer->last_token_at = token_at;
+          ++transfer->output_tokens;
+        });
+    if (!ok) {
       transfer->error = Transfer::LocalError::InvalidPayload;
-      aborted = true;
-      return;
+      return 0;
     }
-    const sse::Usage usage = sse::extract_usage(*event);
-    if (usage.status == sse::UsageStatus::Invalid) {
-      transfer->error = Transfer::LocalError::InvalidPayload;
-      aborted = true;
-      return;
-    }
-    if (usage.status == sse::UsageStatus::ValidTokens) {
-      transfer->has_usage_tokens = true;
-      transfer->usage_completion_tokens = usage.completion_tokens;
-    }
-    if (!content.has_token()) {
-      return;
-    }
-    const Clock::time_point token_at = Clock::now();
-    if (!transfer->first_token_seen) {
-      transfer->first_token_seen = true;
-      transfer->first_token_at = token_at;
-    } else {
-      transfer->itl_ms.push_back(elapsed_ms(transfer->last_token_at, token_at));
-    }
-    transfer->last_token_at = token_at;
-    ++transfer->output_tokens;
-  });
-  // A short count aborts the transfer (used to stop after a malformed frame); a `[DONE]`
-  // frame only records the end-to-end timestamp and lets the remaining bytes drain so
-  // curl can keep the connection alive.
-  return aborted ? 0 : total;
+    // A short count aborts the transfer (used to stop after a malformed frame); a `[DONE]`
+    // frame only records the end-to-end timestamp and lets the remaining bytes drain so
+    // curl can keep the connection alive.
+    return aborted ? 0 : total;
+  } catch (...) {
+    transfer->error = Transfer::LocalError::InvalidPayload;
+    return 0;
+  }
 }
 
 // Map one finished transfer onto a RequestRecord, classifying every failure explicitly.
@@ -190,6 +201,12 @@ void finish_transfer(const Transfer& transfer, CURLcode result, long status,
   }
   if (result == CURLE_OPERATION_TIMEDOUT) {
     record.error_type = "timeout";
+    return;
+  }
+  // HTTP 2xx with clean EOF (e.g., 0-byte body) and no `[DONE]` is a truncated SSE stream,
+  // matching Python and Rust `incomplete_stream`.
+  if (status >= 200 && status < 300 && result == CURLE_OK) {
+    record.error_type = "incomplete_stream";
     return;
   }
   // A transport failure after the first body byte means the stream broke mid-flight;
@@ -261,8 +278,9 @@ bool validate_extra_headers(const std::map<std::string, std::string>& headers,
       return false;
     }
     if (name.find('\r') != std::string::npos || name.find('\n') != std::string::npos ||
-        value.find('\r') != std::string::npos || value.find('\n') != std::string::npos) {
-      error = "scenario field 'extra_headers' must not contain CR or LF characters";
+        name.find('\0') != std::string::npos || value.find('\r') != std::string::npos ||
+        value.find('\n') != std::string::npos || value.find('\0') != std::string::npos) {
+      error = "scenario field 'extra_headers' must not contain CR, LF, or NUL characters";
       return false;
     }
   }
@@ -288,12 +306,19 @@ void configure_handle(CURL* handle, const RequestOptions& options, const std::st
   // ambient proxy in the operator's shell silently inserts a hop (and its own 502s) into
   // every latency sample.
   curl_easy_setopt(handle, CURLOPT_PROXY, "");
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075500
+  curl_easy_setopt(handle, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+  curl_easy_setopt(handle, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
 }
 
 // Outcome of one worker thread. Written by exactly one thread and read only after join.
 struct WorkerResult {
   bool failed = false;
   std::string failure;
+  bool has_finished_at = false;
+  Clock::time_point finished_at;
 };
 
 // Worker count. A local benchmark target shares the machine with the generator, so using
@@ -428,6 +453,9 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
       }
     }
   }
+  if (headers_ok && !has_extra_header("expect")) {
+    headers_ok = append_header("Expect:");
+  }
   if (headers_ok && !options.api_key.empty()) {
     headers_ok = append_header("Authorization: Bearer " + options.api_key);
   }
@@ -467,10 +495,9 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
       if (!paced || !scenario.arrival_rate_rps.has_value()) {
         return true;
       }
-      const auto offset = std::chrono::duration<double>(
-          static_cast<double>(global_index) / *scenario.arrival_rate_rps);
-      return Clock::now() >=
-             phase_start + std::chrono::duration_cast<Clock::duration>(offset);
+      const double elapsed_s = std::chrono::duration<double>(Clock::now() - phase_start).count();
+      const double due_s = static_cast<double>(global_index) / *scenario.arrival_rate_rps;
+      return elapsed_s >= due_s;
     };
 
     while (!result.failed) {
@@ -511,7 +538,12 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
         if (++dispatched_since_perform >= kPerformEvery) {
           dispatched_since_perform = 0;
           int in_flight = 0;
-          curl_multi_perform(multi, &in_flight);
+          const CURLMcode mc = curl_multi_perform(multi, &in_flight);
+          if (mc != CURLM_OK) {
+            result.failed = true;
+            result.failure = std::string("curl_multi_perform failed: ") + curl_multi_strerror(mc);
+            break;
+          }
         }
       }
       if (result.failed) {
@@ -522,7 +554,13 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
       }
 
       int running = 0;
-      curl_multi_perform(multi, &running);
+      const CURLMcode perform_rc = curl_multi_perform(multi, &running);
+      if (perform_rc != CURLM_OK) {
+        result.failed = true;
+        result.failure =
+            std::string("curl_multi_perform failed: ") + curl_multi_strerror(perform_rc);
+        break;
+      }
 
       // Reap every completion, mapping it to its RequestRecord.
       int queued = 0;
@@ -561,7 +599,11 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
         const std::size_t global_index = shard_index(worker_index, next_local, workers);
         const double due_s = static_cast<double>(global_index) / *scenario.arrival_rate_rps -
                              std::chrono::duration<double>(Clock::now() - phase_start).count();
-        wait_ms = due_s <= 0.0 ? 0 : static_cast<long>(std::ceil(due_s * 1000.0));
+        const double raw_ms =
+            due_s <= 0.0
+                ? 0.0
+                : std::clamp(std::ceil(due_s * 1000.0), 0.0, static_cast<double>(kMaxWaitMs));
+        wait_ms = static_cast<long>(raw_ms);
       }
       long suggested_ms = kMaxWaitMs;
       if (curl_multi_timeout(multi, &suggested_ms) == CURLM_OK && suggested_ms >= 0) {
@@ -569,7 +611,12 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
       }
       wait_ms = std::clamp(wait_ms, 0L, kMaxWaitMs);
       int ready = 0;
-      curl_multi_poll(multi, nullptr, 0, static_cast<int>(wait_ms), &ready);
+      const CURLMcode poll_rc = curl_multi_poll(multi, nullptr, 0, static_cast<int>(wait_ms), &ready);
+      if (poll_rc != CURLM_OK) {
+        result.failed = true;
+        result.failure = std::string("curl_multi_poll failed: ") + curl_multi_strerror(poll_rc);
+        break;
+      }
     }
 
     if (result.failed) {
@@ -595,6 +642,8 @@ void run_worker(std::size_t worker_index, long long quota, const ScenarioConfig&
   if (!result.failed && local_count > 0) {
     run_phase(bodies, records, local_count, measured_start, true);
   }
+  result.finished_at = Clock::now();
+  result.has_finished_at = true;
 
   for (CURL* handle : idle_handles) {
     curl_easy_cleanup(handle);
@@ -611,6 +660,14 @@ std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
   RunnerError local;
   RunnerError& sink = error != nullptr ? *error : local;
 
+  if (!validate_target_url(target_url, sink.message)) {
+    return std::nullopt;
+  }
+  if (api_key.find('\r') != std::string::npos || api_key.find('\n') != std::string::npos ||
+      api_key.find('\0') != std::string::npos) {
+    sink.message = "api_key must not contain CR, LF, or NUL characters";
+    return std::nullopt;
+  }
   if (scenario.num_requests <= 0) {
     sink.message = "num_requests must be > 0, got " + std::to_string(scenario.num_requests);
     return std::nullopt;
@@ -620,8 +677,16 @@ std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
         "max_concurrency must be > 0, got " + std::to_string(scenario.max_concurrency);
     return std::nullopt;
   }
-  if (scenario.arrival_rate_rps.has_value() && !(*scenario.arrival_rate_rps > 0.0)) {
-    sink.message = "arrival_rate_rps must be > 0 when set, got " +
+  constexpr double kMaxTimeoutSeconds = 86400.0 * 365.0;
+  if (!std::isfinite(scenario.timeout_s) || !(scenario.timeout_s > 0.0) ||
+      scenario.timeout_s > kMaxTimeoutSeconds) {
+    sink.message = "timeout_s must be a finite number > 0, got " +
+                   std::to_string(scenario.timeout_s);
+    return std::nullopt;
+  }
+  if (scenario.arrival_rate_rps.has_value() &&
+      (!std::isfinite(*scenario.arrival_rate_rps) || !(*scenario.arrival_rate_rps > 0.0))) {
+    sink.message = "arrival_rate_rps must be a finite number > 0 when set, got " +
                    std::to_string(*scenario.arrival_rate_rps);
     return std::nullopt;
   }
@@ -694,7 +759,13 @@ std::optional<BenchmarkReport> run_benchmark(const ScenarioConfig& scenario,
   for (std::thread& thread : threads) {
     thread.join();
   }
-  const double duration_s = std::chrono::duration<double>(Clock::now() - gate.start).count();
+  Clock::time_point latest_finish = gate.start;
+  for (const auto& worker_result : results) {
+    if (worker_result.has_finished_at && worker_result.finished_at > latest_finish) {
+      latest_finish = worker_result.finished_at;
+    }
+  }
+  const double duration_s = std::chrono::duration<double>(latest_finish - gate.start).count();
 
   for (std::size_t index = 0; index < results.size(); ++index) {
     if (!results[index].failed) {

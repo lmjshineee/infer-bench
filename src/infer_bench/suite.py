@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.compare import compare_reports
 from infer_bench.engines import (
     RUN_ENGINES,
@@ -50,6 +51,22 @@ def _as_nonempty_str(context: str, value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{context} must be a non-empty string, got {value!r}")
     return value
+
+
+def _validate_case_name(context: str, value: Any) -> str:
+    name = _as_nonempty_str(context, value)
+    if (
+        "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or "\r" in name
+        or "\n" in name
+        or name in (".", "..")
+        or ".." in name
+        or Path(name).name != name
+    ):
+        raise ValueError(f"{context} contains unsafe path characters: {name!r}")
+    return name
 
 
 def _as_int(context: str, value: Any) -> int:
@@ -138,7 +155,7 @@ def _validate_config(config: SuiteConfig) -> None:
     for index, case in enumerate(config.cases):
         if not isinstance(case, SuiteCaseConfig):
             raise ValueError(f"suite.cases[{index}] must be a SuiteCaseConfig, got {case!r}")
-        _as_nonempty_str(f"suite.cases[{index}].name", case.name)
+        _validate_case_name(f"suite.cases[{index}].name", case.name)
         if case.name in seen_cases:
             raise ValueError(f"suite.cases contains duplicate case name {case.name!r}")
         seen_cases.add(case.name)
@@ -214,7 +231,7 @@ def load_suite(path: str | Path) -> SuiteConfig:
         for required in ("name", "scenario"):
             if required not in item:
                 raise ValueError(f"suite.cases[{index}] is missing required field {required!r}")
-        case_name = _as_nonempty_str(f"suite.cases[{index}].name", item["name"])
+        case_name = _validate_case_name(f"suite.cases[{index}].name", item["name"])
         if case_name in seen_cases:
             raise ValueError(f"suite.cases contains duplicate case name {case_name!r}")
         seen_cases.add(case_name)
@@ -317,24 +334,11 @@ def aggregate_median_report(reports: list[BenchmarkReport]) -> BenchmarkReport:
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
-    return text.replace(secret, "***") if secret else text
+    return redact_text(text, secret)
 
 
 def _redact_value(value: Any, secret: str | None) -> Any:
-    if not secret:
-        return value
-    if isinstance(value, str):
-        return value.replace(secret, "***")
-    if isinstance(value, list):
-        return [_redact_value(item, secret) for item in value]
-    if isinstance(value, dict):
-        return {
-            (key.replace(secret, "***") if isinstance(key, str) else key): _redact_value(
-                item, secret
-            )
-            for key, item in value.items()
-        }
-    return value
+    return redact_value(value, secret)
 
 
 def _load_baseline_report(path: str) -> BenchmarkReport:
@@ -423,14 +427,19 @@ def run_suite(
     for case in config.cases:
         for engine_name in config.engines:
             info = engine_info[engine_name]
-            round_reports: list[BenchmarkReport] = []
+            measured_reports: list[BenchmarkReport] = []
             report_paths: list[str] = []
             failures: list[str] = []
 
             for round_number in range(1, config.rounds + 1):
+                is_warmup = round_number <= config.warmup_rounds
                 report_path = (
                     runs_dir / f"{case.name}__{engine_name}__round_{round_number}.json"
                 )
+                if not report_path.resolve().is_relative_to(runs_dir.resolve()):
+                    raise ValueError(
+                        f"unsafe report path outside runs directory for case {case.name!r}"
+                    )
                 try:
                     round_report = run_with_engine(
                         info,
@@ -445,17 +454,19 @@ def run_suite(
                             f"({type(round_report).__name__})"
                         )
                 except Exception as exc:
-                    failures.append(
-                        _redact_secret(
-                            _round_failure_message(engine_name, round_number, exc),
-                            api_key,
+                    if not is_warmup:
+                        failures.append(
+                            _redact_secret(
+                                _round_failure_message(engine_name, round_number, exc),
+                                api_key,
+                            )
                         )
-                    )
                     continue
-                round_reports.append(round_report)
                 report_paths.append(str(report_path))
+                if not is_warmup:
+                    measured_reports.append(round_report)
 
-            if failures:
+            if failures or not measured_reports:
                 results.append(
                     SuiteCaseResult(
                         case=case.name,
@@ -471,7 +482,6 @@ def run_suite(
                 )
                 continue
 
-            measured_reports = round_reports[config.warmup_rounds :]
             median_report = aggregate_median_report(measured_reports)
             compare_result: CompareResult | None = None
             if case.baseline is not None:
@@ -484,7 +494,16 @@ def run_suite(
                 ]
                 passed = compare_result.passed and not failures
             else:
-                if median_report.error_rate > config.rules.max_error_rate:
+                if not math.isfinite(median_report.error_rate):
+                    failures = [
+                        _redact_secret(
+                            "error_rate regression: candidate error_rate is non-finite "
+                            f"({median_report.error_rate}); fail-closed against limit "
+                            f"{config.rules.max_error_rate:.4f}",
+                            api_key,
+                        )
+                    ]
+                elif median_report.error_rate > config.rules.max_error_rate:
                     failures = [
                         _redact_secret(
                             "error_rate regression: candidate "
@@ -528,7 +547,7 @@ def run_suite(
     )
     markdown_payload = _redact_secret(render_suite_markdown(suite_report), api_key)
     markdown_path.write_text(markdown_payload, encoding="utf-8")
-    return suite_report
+    return SuiteReport.from_dict(summary_payload) if api_key else suite_report
 
 
 def _escape_table_cell(value: str) -> str:

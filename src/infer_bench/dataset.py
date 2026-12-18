@@ -219,8 +219,11 @@ def sample_dataset(
     bucket: LengthBucket | None = None,
     shared_prefix_ratio: float = 0.0,
     shared_prefix: str = "",
+    short_max: int = 256,
+    medium_max: int = 1024,
 ) -> list[DatasetSample]:
     """Deterministically sample prompts with optional bucket filter and shared prefix."""
+    classify_length_bucket(0, short_max=short_max, medium_max=medium_max)
     total = _require_int(count, "count")
     if total < 1:
         raise ValueError(f"count must be >= 1, got {total}")
@@ -250,9 +253,14 @@ def sample_dataset(
         is_shared = index in shared_positions
         if is_shared and shared_prefix:
             prompt = shared_prefix + sample.prompt
+            char_len = len(prompt)
+            sample_bucket = classify_length_bucket(
+                char_len, short_max=short_max, medium_max=medium_max
+            )
         else:
             prompt = sample.prompt
-        char_len = len(prompt)
+            char_len = len(prompt)
+            sample_bucket = sample.bucket
         result.append(
             DatasetSample(
                 sample_id=sample.sample_id,
@@ -260,7 +268,7 @@ def sample_dataset(
                 system_prompt=sample.system_prompt,
                 source_format=sample.source_format,
                 char_len=char_len,
-                bucket=classify_length_bucket(char_len),
+                bucket=sample_bucket,
                 prefix_group="shared" if is_shared else "unique",
             )
         )
@@ -288,7 +296,7 @@ def extract_reasoning_split(chunks: Iterable[dict[str, Any]]) -> ReasoningSplit:
             continue
 
         reasoning = delta.get("reasoning_content")
-        if reasoning is None:
+        if not isinstance(reasoning, str) or not reasoning:
             reasoning = delta.get("reasoning")
         if isinstance(reasoning, str) and reasoning:
             reasoning_parts.append(reasoning)

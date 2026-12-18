@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -36,6 +37,12 @@ _DISPATCH_YIELD_EVERY = 32
 # request body is (re)built only once per request up front.
 _JSON_SEPARATORS = (",", ":")
 
+MAX_SSE_LINE_BYTES = 4 * 1024 * 1024
+
+
+class SSELineTooLongError(ValueError):
+    """An SSE line or unterminated buffer exceeded the maximum allowed length."""
+
 
 class _MalformedChunkError(ValueError):
     """An SSE frame was valid JSON but not a chat.completion.chunk-shaped object."""
@@ -54,10 +61,13 @@ class SSEStreamDecoder:
     instead of parsing a half-written payload.
     """
 
-    __slots__ = ("_buffer",)
+    __slots__ = ("_buffer", "_max_line_bytes")
 
-    def __init__(self) -> None:
+    def __init__(self, max_line_bytes: int = MAX_SSE_LINE_BYTES) -> None:
+        if max_line_bytes <= 0:
+            raise ValueError(f"max_line_bytes must be > 0, got {max_line_bytes}")
         self._buffer = bytearray()
+        self._max_line_bytes = max_line_bytes
 
     def feed(self, chunk: bytes) -> list[str]:
         """Consume raw bytes and return the ``data:`` payloads of all completed lines."""
@@ -67,16 +77,27 @@ class SSEStreamDecoder:
         buffer += chunk
         payloads: list[str] = []
         consumed = 0
+        max_bytes = self._max_line_bytes
         while True:
             newline = buffer.find(_NEWLINE, consumed)
             if newline < 0:
                 break
+            if newline - consumed > max_bytes:
+                buffer.clear()
+                raise SSELineTooLongError(
+                    f"SSE line exceeded maximum length of {max_bytes} bytes"
+                )
             payload = _parse_sse_line(buffer[consumed:newline])
             consumed = newline + 1
             if payload is not None:
                 payloads.append(payload)
         if consumed:
             del buffer[:consumed]
+        if len(buffer) > max_bytes:
+            buffer.clear()
+            raise SSELineTooLongError(
+                f"SSE line exceeded maximum length of {max_bytes} bytes"
+            )
         return payloads
 
 
@@ -162,10 +183,21 @@ def _request_headers(
                 raise ValueError(f"extra_headers name must be non-empty, got {name!r}")
             if not isinstance(value, str):
                 raise ValueError(f"extra_headers[{name!r}] must be a string, got {value!r}")
-            if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
-                raise ValueError("extra_headers must not contain CR or LF characters")
+            if (
+                "\r" in name
+                or "\n" in name
+                or "\x00" in name
+                or "\r" in value
+                or "\n" in value
+                or "\x00" in value
+            ):
+                raise ValueError("extra_headers must not contain CR, LF, or NUL characters")
+            for existing_key in [key for key in headers if key.lower() == name.lower()]:
+                del headers[existing_key]
             headers[name] = value
     if api_key:
+        if "\r" in api_key or "\n" in api_key or "\x00" in api_key:
+            raise ValueError("api_key must not contain CR, LF, or NUL characters")
         for existing_key in [key for key in headers if key.lower() == "authorization"]:
             del headers[existing_key]
         headers["Authorization"] = f"Bearer {api_key}"
@@ -244,7 +276,15 @@ async def _stream_once(
                     # EOF: the stream ended (cleanly or not) before any [DONE] frame.
                     break
                 saw_body = True
-                for data in feed(chunk):
+                try:
+                    frames = feed(chunk)
+                except SSELineTooLongError:
+                    return RequestRecord(
+                        ok=False,
+                        error_type="invalid_payload",
+                        status_code=status,
+                    )
+                for data in frames:
                     if data == _DONE_SENTINEL:
                         done_at = time.perf_counter()
                         done_seen = True
@@ -291,7 +331,7 @@ async def _stream_once(
             )
             return RequestRecord(
                 ok=True,
-                ttft_ms=(first_token_at - started) * 1000.0 if first_token_at else None,
+                ttft_ms=(first_token_at - started) * 1000.0 if first_token_at is not None else None,
                 itl_ms=itl_ms,
                 e2e_ms=(done_at - started) * 1000.0,
                 output_tokens=final_tokens,
@@ -325,6 +365,14 @@ async def _run_guarded(
             return RequestRecord(ok=False, error_type=f"unexpected_{type(exc).__name__.lower()}")
 
 
+async def _cancel_pending(tasks: list[asyncio.Task[Any]]) -> None:
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def run_benchmark(
     scenario: ScenarioConfig,
     target_url: str,
@@ -336,11 +384,16 @@ async def run_benchmark(
     if scenario.max_concurrency <= 0:
         raise ValueError(f"max_concurrency must be > 0, got {scenario.max_concurrency}")
 
+    if not math.isfinite(scenario.timeout_s) or scenario.timeout_s <= 0:
+        raise ValueError(f"timeout_s must be a finite number > 0, got {scenario.timeout_s}")
+
     arrival_rate = scenario.arrival_rate_rps
-    if arrival_rate is not None and arrival_rate <= 0:
+    if arrival_rate is not None and (not math.isfinite(arrival_rate) or arrival_rate <= 0):
         # Guarded here too (not just in the YAML loader): run_benchmark is public API and
-        # a non-positive rate would make i / arrival_rate -inf/undefined instead of paced.
-        raise ValueError(f"arrival_rate_rps must be > 0 when set, got {arrival_rate}")
+        # a non-positive or non-finite rate would make i / arrival_rate invalid.
+        raise ValueError(
+            f"arrival_rate_rps must be a finite number > 0 when set, got {arrival_rate}"
+        )
     if isinstance(scenario.warmup_requests, bool) or scenario.warmup_requests < 0:
         raise ValueError(f"warmup_requests must be >= 0, got {scenario.warmup_requests}")
 
@@ -361,39 +414,47 @@ async def run_benchmark(
     async with aiohttp.ClientSession(connector=connector) as session:
         if warmup_bodies:
             warmup_tasks: list[asyncio.Task[RequestRecord]] = []
-            for index, body in enumerate(warmup_bodies):
-                if index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
+            try:
+                for index, body in enumerate(warmup_bodies):
+                    if index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
+                        await asyncio.sleep(0)
+                    warmup_tasks.append(
+                        asyncio.create_task(
+                            _run_guarded(semaphore, session, url, body, headers, timeout)
+                        )
+                    )
+                # Warmup responses and latencies are intentionally discarded before `started`.
+                await asyncio.gather(*warmup_tasks)
+            except BaseException:
+                await _cancel_pending(warmup_tasks)
+                raise
+
+        started = time.perf_counter()
+        tasks: list[asyncio.Task[RequestRecord]] = []
+        try:
+            for index, body in enumerate(bodies):
+                if arrival_rate is not None:
+                    # Open-loop pacing: request i is dispatched at i / rps seconds after start.
+                    # Sleeping here (instead of in the worker) keeps the schedule accurate even
+                    # when the semaphore is saturated.
+                    delay = (started + index / arrival_rate) - time.perf_counter()
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
+                elif index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
+                    # Unpaced bursts: yield so already-created requests progress while the
+                    # rest of the batch is still being dispatched.
                     await asyncio.sleep(0)
-                warmup_tasks.append(
+                tasks.append(
                     asyncio.create_task(
                         _run_guarded(semaphore, session, url, body, headers, timeout)
                     )
                 )
-            # Warmup responses and latencies are intentionally discarded before `started`.
-            await asyncio.gather(*warmup_tasks)
+            # Every task resolves to a RequestRecord (failures are converted, not raised), so
+            # gather cannot lose or reorder a record.
+            records = await asyncio.gather(*tasks)
+        except BaseException:
+            await _cancel_pending(tasks)
+            raise
+        duration_s = time.perf_counter() - started
 
-        started = time.perf_counter()
-        tasks: list[asyncio.Task[RequestRecord]] = []
-        for index, body in enumerate(bodies):
-            if arrival_rate is not None:
-                # Open-loop pacing: request i is dispatched at i / rps seconds after start.
-                # Sleeping here (instead of in the worker) keeps the schedule accurate even
-                # when the semaphore is saturated.
-                delay = (started + index / arrival_rate) - time.perf_counter()
-                if delay > 0.0:
-                    await asyncio.sleep(delay)
-            elif index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
-                # Unpaced bursts: yield so already-created requests progress while the
-                # rest of the batch is still being dispatched.
-                await asyncio.sleep(0)
-            tasks.append(
-                asyncio.create_task(
-                    _run_guarded(semaphore, session, url, body, headers, timeout)
-                )
-            )
-        # Every task resolves to a RequestRecord (failures are converted, not raised), so
-        # gather cannot lose or reorder a record.
-        records = await asyncio.gather(*tasks)
-
-    duration_s = time.perf_counter() - started
     return aggregate_report(scenario.name, target_url, list(records), duration_s)

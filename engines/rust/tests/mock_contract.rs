@@ -445,3 +445,48 @@ async fn shutdown_drains_an_in_flight_stream_instead_of_truncating_it() {
     assert_eq!(occurrences(&buffer, TOKEN_MARKER), 3);
     handle.shutdown().await.expect("clean shutdown");
 }
+
+#[tokio::test]
+async fn non_stream_request_honours_ttft_itl_and_prefix_cache() {
+    let config = MockConfig {
+        output_tokens: 3,
+        ttft_ms: 40.0,
+        itl_ms: 15.0,
+        prefix_factor: 0.25,
+        ..MockConfig::default()
+    };
+    let handle = spawn_mock(config).await;
+    let mut stream = connect(&handle).await;
+
+    let first_start = Instant::now();
+    send(&mut stream, &chat_request(None, false)).await;
+    let mut buffer = Vec::new();
+    read_until(&mut stream, &mut buffer, "first non-stream completion", |bytes| {
+        bytes.windows(4).any(|window| window == b"\r\n\r\n")
+            && String::from_utf8_lossy(bytes).contains("\"finish_reason\":\"stop\"")
+    })
+    .await;
+    let first_elapsed = first_start.elapsed();
+    // 40ms + 2 * 15ms = 70ms expected on cold cache.
+    assert!(
+        first_elapsed >= Duration::from_millis(55),
+        "cold non-stream elapsed = {first_elapsed:?}"
+    );
+
+    // Second identical prompt should hit prefix cache: 10ms + 2 * 15ms = 40ms.
+    let second_start = Instant::now();
+    send(&mut stream, &chat_request(None, false)).await;
+    let mut buffer2 = Vec::new();
+    read_until(&mut stream, &mut buffer2, "second non-stream completion", |bytes| {
+        bytes.windows(4).any(|window| window == b"\r\n\r\n")
+            && String::from_utf8_lossy(bytes).contains("\"finish_reason\":\"stop\"")
+    })
+    .await;
+    let second_elapsed = second_start.elapsed();
+    assert!(
+        second_elapsed >= Duration::from_millis(25),
+        "warm non-stream elapsed = {second_elapsed:?}"
+    );
+
+    handle.shutdown().await.expect("clean shutdown");
+}

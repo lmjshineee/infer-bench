@@ -17,11 +17,28 @@ pub const DONE_SENTINEL: &str = "[DONE]";
 /// Field name whose payload carries a token.
 const DATA_FIELD: &str = "data";
 
+/// Hard upper bound for one SSE line (or unterminated buffered prefix) to prevent OOM.
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// An SSE line or buffered prefix exceeded [`MAX_LINE_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineTooLongError;
+
 /// Incremental SSE frame decoder.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseDecoder {
     /// Raw bytes that have not yet been terminated by `\n`.
     buffer: Vec<u8>,
+    max_line_bytes: usize,
+}
+
+impl Default for SseDecoder {
+    fn default() -> Self {
+        Self {
+            buffer: Vec::new(),
+            max_line_bytes: MAX_LINE_BYTES,
+        }
+    }
 }
 
 impl SseDecoder {
@@ -29,17 +46,27 @@ impl SseDecoder {
         Self::default()
     }
 
-    /// Feed one arbitrary network chunk and return every `data:` payload that is now
-    /// complete. Non-`data` fields (``event:``, ``id:``, ``retry:``), blank separator lines
-    /// and ``:`` comment lines are ignored.
-    ///
-    /// Newlines are ASCII, so splitting on byte `0x0A` can never cut a multi-byte UTF-8
-    /// sequence in half; per-line lossy decoding is therefore equivalent to an incremental
-    /// decoder and mirrors the Python runner's `errors="replace"` behaviour.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+    pub fn with_max_line_bytes(max_line_bytes: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            max_line_bytes: if max_line_bytes > 0 {
+                max_line_bytes
+            } else {
+                MAX_LINE_BYTES
+            },
+        }
+    }
+
+    /// Consume `chunk` and return completed `data:` payloads, failing closed if any line
+    /// or buffered prefix exceeds `max_line_bytes`.
+    pub fn try_feed(&mut self, chunk: &[u8]) -> Result<Vec<String>, LineTooLongError> {
         let mut payloads = Vec::new();
         if chunk.is_empty() {
-            return payloads;
+            return Ok(payloads);
+        }
+        if !chunk.contains(&b'\n') && self.buffer.len().saturating_add(chunk.len()) > self.max_line_bytes {
+            self.buffer.clear();
+            return Err(LineTooLongError);
         }
         self.buffer.extend_from_slice(chunk);
 
@@ -48,6 +75,10 @@ impl SseDecoder {
             .iter()
             .position(|&byte| byte == b'\n')
         {
+            if offset > self.max_line_bytes {
+                self.buffer.clear();
+                return Err(LineTooLongError);
+            }
             let line_end = consumed + offset;
             if let Some(payload) = parse_sse_line(&self.buffer[consumed..line_end]) {
                 payloads.push(payload);
@@ -57,7 +88,16 @@ impl SseDecoder {
         if consumed > 0 {
             self.buffer.drain(..consumed);
         }
-        payloads
+        if self.buffer.len() > self.max_line_bytes {
+            self.buffer.clear();
+            return Err(LineTooLongError);
+        }
+        Ok(payloads)
+    }
+
+    /// Convenience wrapper over [`SseDecoder::try_feed`].
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.try_feed(chunk).unwrap_or_default()
     }
 
     /// Bytes held back because their line terminator has not arrived yet.
@@ -343,5 +383,21 @@ mod tests {
         .unwrap();
         assert_eq!(extract_content(&frame), Ok(None));
         assert_eq!(extract_usage_completion_tokens(&frame), Ok(Some(10)));
+    }
+
+    #[test]
+    fn oversized_sse_line_fails_closed_and_clears_buffer() {
+        let mut decoder = SseDecoder::with_max_line_bytes(32);
+        assert_eq!(
+            decoder.try_feed(b"data: {\"ok\":1}\n"),
+            Ok(vec!["{\"ok\":1}".to_owned()])
+        );
+        let too_long = vec![b'a'; 40];
+        assert_eq!(decoder.try_feed(&too_long), Err(LineTooLongError));
+        assert_eq!(decoder.buffered_bytes(), 0);
+
+        let long_line = format!("data: {}\n", "x".repeat(33));
+        assert_eq!(decoder.try_feed(long_line.as_bytes()), Err(LineTooLongError));
+        assert_eq!(decoder.buffered_bytes(), 0);
     }
 }

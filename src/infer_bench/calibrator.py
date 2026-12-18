@@ -402,18 +402,61 @@ def _optimize_fit_cost(
         x0 = fixed_cost[key]
         f0 = best_score.fit_mape_pct
         if x0 <= 0.0:
-            improved = False
-            for factor in (0.25, 0.5, 1.0, 2.0, 4.0, 8.0):
+            points: list[tuple[float, float]] = [(0.0, f0)]
+            best_val = 0.0
+            best_mape = f0
+            for val in (1e-4, 1e-3, 1e-2, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0):
                 if evaluations - start_evaluations >= quota:
                     break
                 candidate = dict(fixed_cost)
-                candidate[key] = factor
+                candidate[key] = val
                 score = evaluate(candidate)
-                if score.fit_mape_pct < f0:
-                    f0 = score.fit_mape_pct
-                    improved = True
-                elif improved:
+                points.append((val, score.fit_mape_pct))
+                if score.fit_mape_pct < best_mape:
+                    best_mape = score.fit_mape_pct
+                    best_val = val
+                elif best_val > 0.0 and val > best_val:
                     break
+            if best_val > 0.0 and evaluations - start_evaluations < quota:
+                for _ in range(8):
+                    if evaluations - start_evaluations >= quota:
+                        break
+                    if any(v > best_val for v, _ in points):
+                        break
+                    val = best_val * 2.0
+                    candidate = dict(fixed_cost)
+                    candidate[key] = val
+                    score = evaluate(candidate)
+                    points.append((val, score.fit_mape_pct))
+                    if score.fit_mape_pct < best_mape:
+                        best_mape = score.fit_mape_pct
+                        best_val = val
+                    else:
+                        break
+                if (
+                    not any(0.0 < v < best_val for v, _ in points)
+                    and evaluations - start_evaluations < quota
+                ):
+                    val = best_val * 0.5
+                    candidate = dict(fixed_cost)
+                    candidate[key] = val
+                    score = evaluate(candidate)
+                    points.append((val, score.fit_mape_pct))
+                    if score.fit_mape_pct < best_mape:
+                        best_mape = score.fit_mape_pct
+                        best_val = val
+                left_vals = [v for v, _ in points if 0.0 < v < best_val]
+                right_vals = [v for v, _ in points if v > best_val]
+                if left_vals and right_vals and evaluations - start_evaluations < quota:
+                    golden_refine(
+                        key,
+                        fixed_cost,
+                        1.0,
+                        max(left_vals),
+                        min(right_vals),
+                        quota,
+                        start_evaluations,
+                    )
             return
 
         points: list[tuple[float, float]] = [(1.0, f0)]
@@ -883,9 +926,12 @@ def calibrate_cost_model(
             )
         )
 
+    has_active_rules = rules is not None and any(
+        getattr(rules, field) is not None for field in _RULE_FIELDS
+    )
     passed = (
         after_parity.passed
-        if rules is not None
+        if has_active_rules
         else after_score.fit_mape_pct <= before_score.fit_mape_pct
     )
     provenance = after_parity.provenance

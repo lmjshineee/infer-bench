@@ -6,17 +6,20 @@ import asyncio
 import hashlib
 import json
 import math
+import socket
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 from urllib.parse import urlsplit
 
 import aiohttp
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.metrics import aggregate_report
-from infer_bench.runner import SSEStreamDecoder
+from infer_bench.runner import SSELineTooLongError, SSEStreamDecoder, _cancel_pending
 from infer_bench.scenario import generate_prompts, generate_warmup_prompts
 from infer_bench.schemas import (
     BenchmarkTrace,
@@ -46,9 +49,7 @@ _POLL_INTERVAL_S = 0.05
 
 
 def _redact(text: str, api_key: str | None) -> str:
-    if api_key:
-        return text.replace(api_key, "***")
-    return text
+    return redact_text(text, api_key)
 
 
 def _validate_base_url(target_url: str) -> str:
@@ -105,12 +106,23 @@ def _build_headers(
                 raise ValueError(f"extra_headers name must be non-empty, got {name!r}")
             if not isinstance(value, str):
                 raise ValueError(f"extra_headers[{name!r}] must be a string, got {value!r}")
-            if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
-                raise ValueError("extra_headers must not contain CR or LF characters")
+            if (
+                "\r" in name
+                or "\n" in name
+                or "\x00" in name
+                or "\r" in value
+                or "\n" in value
+                or "\x00" in value
+            ):
+                raise ValueError("extra_headers must not contain CR, LF, or NUL characters")
+            for existing_key in [key for key in headers if key.lower() == name.lower()]:
+                del headers[existing_key]
             headers[name] = value
     if api_key is not None and not isinstance(api_key, str):
         raise ValueError(f"api_key must be a string or None, got {api_key!r}")
     if api_key:
+        if "\r" in api_key or "\n" in api_key or "\x00" in api_key:
+            raise ValueError("api_key must not contain CR, LF, or NUL characters")
         for existing_key in [key for key in headers if key.lower() == "authorization"]:
             del headers[existing_key]
         headers["Authorization"] = f"Bearer {api_key}"
@@ -228,6 +240,25 @@ def build_llama_server_command(config: LlamaServerConfig) -> list[str]:
     return command
 
 
+def _connect_host_for(host: str) -> str:
+    cleaned = host.strip()
+    if cleaned in ("0.0.0.0", "::", "[::]", ""):
+        return "127.0.0.1"
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return cleaned[1:-1]
+    return cleaned
+
+
+def _check_port_available(host: str, port: int) -> None:
+    connect_host = _connect_host_for(host)
+    try:
+        sock = socket.create_connection((connect_host, port), timeout=0.2)
+    except OSError:
+        return
+    sock.close()
+    raise RuntimeError(f"port {port} on {connect_host} is already in use")
+
+
 class LlamaServerProcess:
     """Async lifecycle manager for a local llama-server subprocess."""
 
@@ -235,36 +266,72 @@ class LlamaServerProcess:
         self.config = config
         self._provenance: TraceProvenance | None = None
         self._process: asyncio.subprocess.Process | None = None
+        self._stderr_file: IO[bytes] | None = None
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.config.host}:{self.config.port}"
+        host = _connect_host_for(self.config.host)
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"http://{host}:{self.config.port}"
 
     @property
     def provenance(self) -> TraceProvenance | None:
         return self._provenance
+
+    def _read_stderr_tail(self) -> str:
+        handle = self._stderr_file
+        if handle is None:
+            return ""
+        try:
+            handle.flush()
+            handle.seek(0)
+            raw = handle.read()
+        except OSError:
+            return ""
+        if not raw:
+            return ""
+        text = " ".join(raw.decode("utf-8", "replace").split())
+        if len(text) > 512:
+            text = text[-512:]
+        return _redact(text, self.config.api_key)
+
+    def _close_stderr_file(self) -> None:
+        handle, self._stderr_file = self._stderr_file, None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
 
     async def start(self) -> TraceProvenance:
         _validate_llama_server_config(self.config)
         if self._process is not None and self._process.returncode is None:
             raise RuntimeError("llama-server process is already running")
         self._provenance = None
+        await asyncio.to_thread(_check_port_available, self.config.host, self.config.port)
         command = build_llama_server_command(self.config)
+        stderr_file = tempfile.TemporaryFile(mode="w+b")
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=stderr_file,
             )
         except OSError as exc:
+            stderr_file.close()
             raise RuntimeError(
                 _redact(f"failed to launch llama-server: {exc}", self.config.api_key)
             ) from exc
+        except BaseException:
+            stderr_file.close()
+            raise
+        self._stderr_file = stderr_file
         self._process = process
         try:
             await self._wait_until_ready(process)
-            model_sha256 = compute_file_sha256(self.config.model_path)
+            model_sha256 = await asyncio.to_thread(compute_file_sha256, self.config.model_path)
             runtime_version = await self._probe_version()
             server_args: dict[str, Any] = {
                 "executable": self.config.executable,
@@ -293,7 +360,10 @@ class LlamaServerProcess:
         except BaseException:
             if self._process is process:
                 self._process = None
-            await self._terminate_process(process)
+            try:
+                await self._terminate_process(process)
+            finally:
+                self._close_stderr_file()
             raise
         self._provenance = provenance
         return provenance
@@ -310,16 +380,24 @@ class LlamaServerProcess:
         async with aiohttp.ClientSession() as session:
             while True:
                 if process.returncode is not None:
+                    stderr_tail = self._read_stderr_tail()
+                    suffix = f"; stderr: {stderr_tail}" if stderr_tail else ""
                     raise RuntimeError(
                         _redact(
                             "llama-server exited before becoming ready "
-                            f"(exit code {process.returncode})",
+                            f"(exit code {process.returncode}){suffix}",
                             self.config.api_key,
                         )
                     )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
-                    detail = f" ({last_detail})" if last_detail else ""
+                    stderr_tail = self._read_stderr_tail()
+                    detail_parts = []
+                    if last_detail:
+                        detail_parts.append(last_detail)
+                    if stderr_tail:
+                        detail_parts.append(f"stderr: {stderr_tail}")
+                    detail = f" ({'; '.join(detail_parts)})" if detail_parts else ""
                     raise RuntimeError(
                         _redact(
                             "llama-server did not become ready within "
@@ -334,15 +412,28 @@ class LlamaServerProcess:
                     ) as response:
                         await response.read()
                         if 200 <= response.status < 300:
+                            await asyncio.sleep(0.01)
+                            if process.returncode is not None:
+                                stderr_tail = self._read_stderr_tail()
+                                suffix = f"; stderr: {stderr_tail}" if stderr_tail else ""
+                                raise RuntimeError(
+                                    _redact(
+                                        "llama-server exited before becoming ready "
+                                        f"(exit code {process.returncode}){suffix}",
+                                        self.config.api_key,
+                                    )
+                                )
                             return
                         last_detail = f"health status {response.status}"
                 except (TimeoutError, aiohttp.ClientError, OSError) as exc:
                     last_detail = _redact(f"{type(exc).__name__}: {exc}", self.config.api_key)
                 if process.returncode is not None:
+                    stderr_tail = self._read_stderr_tail()
+                    suffix = f"; stderr: {stderr_tail}" if stderr_tail else ""
                     raise RuntimeError(
                         _redact(
                             "llama-server exited before becoming ready "
-                            f"(exit code {process.returncode})",
+                            f"(exit code {process.returncode}){suffix}",
                             self.config.api_key,
                         )
                     )
@@ -376,6 +467,13 @@ class LlamaServerProcess:
             except TimeoutError:
                 await process.wait()
             return None
+        except BaseException:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            raise
         if process.returncode != 0:
             return None
         text = stdout.decode("utf-8", "replace").strip()
@@ -390,26 +488,37 @@ class LlamaServerProcess:
         return None
 
     async def _terminate_process(self, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is None:
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(process.wait(), timeout=_STOP_TIMEOUT_S)
-            except TimeoutError:
+        try:
+            if process.returncode is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=_STOP_TIMEOUT_S)
+                except TimeoutError:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+            else:
+                await process.wait()
+        except BaseException:
+            if process.returncode is None:
                 try:
                     process.kill()
                 except ProcessLookupError:
                     pass
-                await process.wait()
-        else:
-            await process.wait()
+            raise
 
     async def stop(self) -> None:
         process, self._process = self._process, None
-        if process is not None:
-            await self._terminate_process(process)
+        try:
+            if process is not None:
+                await self._terminate_process(process)
+        finally:
+            self._close_stderr_file()
 
     async def __aenter__(self) -> LlamaServerProcess:
         await self.start()
@@ -458,23 +567,22 @@ async def _fetch_models(
     return models
 
 
-async def _probe_json(
+async def _probe_endpoint(
     session: aiohttp.ClientSession,
     url: str,
     headers: Mapping[str, str],
-) -> Any | None:
+) -> tuple[int | None, Any | None]:
     try:
         async with session.get(url, headers=headers) as response:
             status = response.status
             body = await response.read()
     except (TimeoutError, aiohttp.ClientError, OSError):
-        return None
-    if not 200 <= status < 300:
-        return None
+        return None, None
     try:
-        return json.loads(body)
+        parsed = json.loads(body) if body else None
     except (ValueError, UnicodeError):
-        return None
+        parsed = None
+    return status, parsed
 
 
 def _slot_is_idle(slot: Any) -> bool:
@@ -506,15 +614,23 @@ async def probe_target(
     client_timeout = aiohttp.ClientTimeout(total=timeout)
     async with aiohttp.ClientSession(timeout=client_timeout) as session:
         models = await _fetch_models(session, models_url, headers, api_key)
-        raw_health = await _probe_json(session, health_url, headers)
-        slots_payload = await _probe_json(session, slots_url, headers)
+        health_status, raw_health = await _probe_endpoint(session, health_url, headers)
+        slots_status, slots_payload = await _probe_endpoint(session, slots_url, headers)
 
-    healthy = True
+    healthy = (
+        health_status is None
+        or 200 <= health_status < 300
+        or health_status in (404, 405, 501)
+    )
     runtime = "openai-compatible"
     raw_health_dict = raw_health if isinstance(raw_health, dict) else None
     slots_total: int | None = None
     slots_idle: int | None = None
-    if isinstance(slots_payload, list):
+    if (
+        slots_status is not None
+        and 200 <= slots_status < 300
+        and isinstance(slots_payload, list)
+    ):
         runtime = "llama-server"
         slots_total = len(slots_payload)
         slots_idle = sum(1 for slot in slots_payload if _slot_is_idle(slot))
@@ -682,6 +798,7 @@ async def _stream_once(
             itl_ms: list[float] = []
             reasoning_chunks = 0
             content_chunks = 0
+            timed_chunks = 0
             prompt_tokens: int | None = None
             completion_tokens: int | None = None
             usage_cached_tokens: int | None = None
@@ -690,19 +807,30 @@ async def _stream_once(
             done_seen = False
 
             def register_token(timestamp: float) -> None:
-                nonlocal first_token_at, last_token_at
+                nonlocal first_token_at, last_token_at, timed_chunks
                 if first_token_at is None:
                     first_token_at = timestamp
                 elif last_token_at is not None:
                     itl_ms.append((timestamp - last_token_at) * 1000.0)
                 last_token_at = timestamp
+                timed_chunks += 1
 
             while True:
                 chunk = await content_stream.readany()
                 if not chunk:
                     break
                 saw_body = True
-                for data in decoder.feed(chunk):
+                try:
+                    frames = decoder.feed(chunk)
+                except SSELineTooLongError:
+                    return _failure_record(
+                        request_id=request_id,
+                        arrival_offset_ms=arrival_offset_ms,
+                        prefix_group=prefix_group,
+                        error_type="invalid_payload",
+                        status_code=status,
+                    )
+                for data in frames:
                     if data == _DONE_SENTINEL:
                         done_at = time.perf_counter()
                         done_seen = True
@@ -739,13 +867,11 @@ async def _stream_once(
                     if ttft_mode == "first_non_empty":
                         if parsed.reasoning is not None or parsed.content is not None:
                             now = time.perf_counter()
-                            if parsed.reasoning is not None:
-                                register_token(now)
                             if parsed.content is not None:
                                 content_chunks += 1
                                 if first_content_at is None:
                                     first_content_at = now
-                                register_token(now)
+                            register_token(now)
                     elif parsed.content is not None:
                         content_chunks += 1
                         now = time.perf_counter()
@@ -782,11 +908,17 @@ async def _stream_once(
             )
             tpot_ms: float | None = None
             if (
-                final_tokens > 1
+                timed_chunks >= 2
                 and first_token_at is not None
                 and last_token_at is not None
             ):
-                tpot_ms = (last_token_at - first_token_at) * 1000.0 / (final_tokens - 1)
+                denom_tokens = (
+                    content_chunks
+                    if (ttft_mode == "content_only" and reasoning_chunks > 0)
+                    else final_tokens
+                )
+                if denom_tokens > 1:
+                    tpot_ms = (last_token_at - first_token_at) * 1000.0 / (denom_tokens - 1)
             return RequestTraceRecord(
                 request_id=request_id,
                 arrival_offset_ms=arrival_offset_ms,
@@ -1084,10 +1216,46 @@ async def run_real_benchmark(
     async with aiohttp.ClientSession(connector=connector) as session:
         if warmup_bodies:
             warmup_tasks: list[asyncio.Task[RequestTraceRecord]] = []
-            for index, (plan, body) in enumerate(zip(warmup_planned, warmup_bodies, strict=True)):
-                if index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
+            try:
+                for index, (plan, body) in enumerate(
+                    zip(warmup_planned, warmup_bodies, strict=True)
+                ):
+                    if index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
+                        await asyncio.sleep(0)
+                    warmup_tasks.append(
+                        asyncio.create_task(
+                            _run_guarded(
+                                semaphore,
+                                session,
+                                endpoint_url,
+                                body,
+                                headers,
+                                timeout,
+                                request_id=plan.request_id,
+                                benchmark_started=None,
+                                prefix_group=plan.prefix_group,
+                                ttft_mode=ttft_mode,
+                            )
+                        )
+                    )
+                await asyncio.gather(*warmup_tasks)
+            except BaseException:
+                await _cancel_pending(warmup_tasks)
+                raise
+
+        benchmark_started = time.perf_counter()
+        tasks: list[asyncio.Task[RequestTraceRecord]] = []
+        try:
+            for index, (plan, body) in enumerate(zip(main_planned, main_bodies, strict=True)):
+                if scenario.arrival_rate_rps is not None:
+                    delay = (
+                        benchmark_started + index / scenario.arrival_rate_rps
+                    ) - time.perf_counter()
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
+                elif index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
                     await asyncio.sleep(0)
-                warmup_tasks.append(
+                tasks.append(
                     asyncio.create_task(
                         _run_guarded(
                             semaphore,
@@ -1097,44 +1265,17 @@ async def run_real_benchmark(
                             headers,
                             timeout,
                             request_id=plan.request_id,
-                            benchmark_started=None,
+                            benchmark_started=benchmark_started,
                             prefix_group=plan.prefix_group,
                             ttft_mode=ttft_mode,
                         )
                     )
                 )
-            await asyncio.gather(*warmup_tasks)
-
-        benchmark_started = time.perf_counter()
-        tasks: list[asyncio.Task[RequestTraceRecord]] = []
-        for index, (plan, body) in enumerate(zip(main_planned, main_bodies, strict=True)):
-            if scenario.arrival_rate_rps is not None:
-                delay = (
-                    benchmark_started + index / scenario.arrival_rate_rps
-                ) - time.perf_counter()
-                if delay > 0.0:
-                    await asyncio.sleep(delay)
-            elif index % _DISPATCH_YIELD_EVERY == _DISPATCH_YIELD_EVERY - 1:
-                await asyncio.sleep(0)
-            tasks.append(
-                asyncio.create_task(
-                    _run_guarded(
-                        semaphore,
-                        session,
-                        endpoint_url,
-                        body,
-                        headers,
-                        timeout,
-                        request_id=plan.request_id,
-                        benchmark_started=benchmark_started,
-                        prefix_group=plan.prefix_group,
-                        ttft_mode=ttft_mode,
-                    )
-                )
-            )
-        records = await asyncio.gather(*tasks)
-
-    duration_s = time.perf_counter() - benchmark_started
+            records = await asyncio.gather(*tasks)
+        except BaseException:
+            await _cancel_pending(tasks)
+            raise
+        duration_s = time.perf_counter() - benchmark_started
     request_records = [
         RequestRecord(
             ok=record.ok,
@@ -1160,10 +1301,10 @@ async def run_real_benchmark(
 
 def _require_positive_number_or_zero(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"temperature must be a finite number, got {value!r}")
+        raise ValueError(f"temperature must be a finite number >= 0, got {value!r}")
     number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"temperature must be a finite number, got {value!r}")
+    if not math.isfinite(number) or number < 0.0:
+        raise ValueError(f"temperature must be a finite number >= 0, got {value!r}")
     return number
 
 
@@ -1183,9 +1324,8 @@ def write_trace(
         raise ValueError(f"api_key must be a string or None, got {api_key!r}")
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(trace.to_dict(), ensure_ascii=False, indent=2)
-    if api_key:
-        text = text.replace(api_key, "***")
+    payload = redact_value(trace.to_dict(), api_key)
+    text = redact_text(json.dumps(payload, ensure_ascii=False, indent=2), api_key)
     path.write_text(text + "\n", encoding="utf-8")
     return path
 

@@ -613,9 +613,9 @@ bool parse_extra_headers(const Field& field, std::map<std::string, std::string>&
       return false;
     }
     if (name.find('\r') != std::string::npos || name.find('\n') != std::string::npos ||
-        value.text.find('\r') != std::string::npos ||
-        value.text.find('\n') != std::string::npos) {
-      error = "scenario field 'extra_headers' must not contain CR or LF characters";
+        name.find('\0') != std::string::npos || value.text.find('\r') != std::string::npos ||
+        value.text.find('\n') != std::string::npos || value.text.find('\0') != std::string::npos) {
+      error = "scenario field 'extra_headers' must not contain CR, LF, or NUL characters";
       return false;
     }
     out[name] = value.text;
@@ -632,7 +632,8 @@ bool validate(const ScenarioConfig& scenario, std::string& error) {
     error = "max_concurrency must be > 0, got " + std::to_string(scenario.max_concurrency);
     return false;
   }
-  if (!(scenario.shared_prefix_ratio >= 0.0 && scenario.shared_prefix_ratio <= 1.0)) {
+  if (!std::isfinite(scenario.shared_prefix_ratio) ||
+      !(scenario.shared_prefix_ratio >= 0.0 && scenario.shared_prefix_ratio <= 1.0)) {
     error = "shared_prefix_ratio must be within [0.0, 1.0], got " +
             std::to_string(scenario.shared_prefix_ratio);
     return false;
@@ -645,12 +646,15 @@ bool validate(const ScenarioConfig& scenario, std::string& error) {
     error = "max_tokens must be > 0, got " + std::to_string(scenario.max_tokens);
     return false;
   }
-  if (!(scenario.timeout_s > 0.0)) {
-    error = "timeout_s must be > 0, got " + std::to_string(scenario.timeout_s);
+  constexpr double kMaxTimeoutSeconds = 86400.0 * 365.0;
+  if (!std::isfinite(scenario.timeout_s) || !(scenario.timeout_s > 0.0) ||
+      scenario.timeout_s > kMaxTimeoutSeconds) {
+    error = "timeout_s must be a finite number > 0, got " + std::to_string(scenario.timeout_s);
     return false;
   }
-  if (scenario.arrival_rate_rps.has_value() && !(*scenario.arrival_rate_rps > 0.0)) {
-    error = "arrival_rate_rps must be > 0 when set, got " +
+  if (scenario.arrival_rate_rps.has_value() &&
+      (!std::isfinite(*scenario.arrival_rate_rps) || !(*scenario.arrival_rate_rps > 0.0))) {
+    error = "arrival_rate_rps must be a finite number > 0 when set, got " +
             std::to_string(*scenario.arrival_rate_rps);
     return false;
   }

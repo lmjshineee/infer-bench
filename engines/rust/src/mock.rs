@@ -61,6 +61,9 @@ const MAX_PREFIX_ENTRIES: usize = 100_000;
 /// Largest accepted request body; the real bodies are a few hundred bytes.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+/// Hard upper bound on simulated TTFT / ITL delays to prevent Duration overflow.
+const MAX_LATENCY_MS: f64 = 86_400_000.0;
+
 /// How long in-flight streams may take to finish after a shutdown signal.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -104,6 +107,20 @@ impl MockConfig {
                 return Err(format!("{name} must be a finite value >= 0, got {value}"));
             }
         }
+        for (name, ms) in [
+            ("ttft_ms", self.ttft_ms),
+            ("itl_ms", self.itl_ms),
+            ("ttft_ms * prefix_factor", self.ttft_ms * self.prefix_factor),
+        ] {
+            if !ms.is_finite()
+                || ms > MAX_LATENCY_MS
+                || Duration::try_from_secs_f64(ms / 1000.0).is_err()
+            {
+                return Err(format!(
+                    "{name} exceeds maximum allowed latency ({MAX_LATENCY_MS} ms)"
+                ));
+            }
+        }
         if self.output_tokens == 0 || self.output_tokens > MAX_OUTPUT_TOKENS {
             return Err(format!(
                 "output_tokens must be in 1..={MAX_OUTPUT_TOKENS}, got {}",
@@ -144,6 +161,21 @@ pub async fn bind(config: &MockConfig) -> Result<(TcpListener, std::net::SocketA
     Ok((listener, address))
 }
 
+fn is_transient_accept_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    matches!(error.raw_os_error(), Some(23 | 24))
+}
+
 /// Serve forever, until `shutdown` resolves; then stop accepting and drain in-flight
 /// connections (bounded by [`DRAIN_TIMEOUT`]).
 pub async fn serve<F>(
@@ -167,7 +199,12 @@ where
             accepted = listener.accept() => {
                 let (stream, _peer) = match accepted {
                     Ok(accepted) => accepted,
-                    // Not swallowed: a server that cannot accept is broken, not "idle".
+                    Err(error) if is_transient_accept_error(&error) => {
+                        eprintln!("infer-bench-rs: warning: transient accept error: {error}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    // Not swallowed: a fatal accept failure is surfaced, not hidden.
                     Err(error) => return Err(format!("accept failed: {error}")),
                 };
                 // Latency-sensitive framing: never coalesce two SSE frames behind Nagle.
@@ -398,10 +435,11 @@ fn extract_prompt(payload: &Value) -> String {
 
 /// `max_tokens` / `max_completion_tokens` override the configured output length.
 fn resolve_output_tokens(payload: &Value, default_tokens: u32) -> Result<u32, String> {
-    let Some(raw) = payload
-        .get("max_tokens")
-        .or_else(|| payload.get("max_completion_tokens"))
-    else {
+    let raw = match payload.get("max_tokens") {
+        Some(Value::Null) | None => payload.get("max_completion_tokens"),
+        Some(value) => Some(value),
+    };
+    let Some(raw) = raw.filter(|value| !value.is_null()) else {
         return Ok(default_tokens);
     };
     let parsed = match raw {
@@ -540,7 +578,16 @@ async fn handle(
     let completion_id = state.completion_id();
     let created = state.created;
 
+    let effective_ttft_ms = state.effective_ttft_ms(&extract_prompt(&payload));
+    let itl_ms = state.config.itl_ms;
+
     if payload.get("stream").and_then(Value::as_bool) != Some(true) {
+        let total_ms = effective_ttft_ms + itl_ms * (output_tokens.saturating_sub(1) as f64);
+        if let Ok(delay) = Duration::try_from_secs_f64(total_ms / 1000.0) {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
         let text = completion_text(output_tokens);
         return Ok(json_response(
             StatusCode::OK,
@@ -563,15 +610,21 @@ async fn handle(
         ));
     }
 
-    let effective_ttft_ms = state.effective_ttft_ms(&extract_prompt(&payload));
-    let itl_ms = state.config.itl_ms;
     let (tx, rx) = mpsc::channel::<Frame<Bytes>>(1);
     tokio::spawn(async move {
         // Absolute deadlines: per-frame drift must not accumulate across tokens.
-        let first_due = Instant::now() + Duration::from_secs_f64(effective_ttft_ms / 1000.0);
-        let itl = Duration::from_secs_f64(itl_ms / 1000.0);
+        let ttft_dur = Duration::try_from_secs_f64(effective_ttft_ms / 1000.0)
+            .unwrap_or(Duration::ZERO);
+        let first_due = Instant::now()
+            .checked_add(ttft_dur)
+            .unwrap_or_else(Instant::now);
+        let itl = Duration::try_from_secs_f64(itl_ms / 1000.0).unwrap_or(Duration::ZERO);
         for index in 0..output_tokens {
-            tokio::time::sleep_until((first_due + itl * index).into()).await;
+            let target_due = itl
+                .checked_mul(index)
+                .and_then(|offset| first_due.checked_add(offset))
+                .unwrap_or(first_due);
+            tokio::time::sleep_until(target_due.into()).await;
             let frame = token_frame(&completion_id, created, &model_json, index);
             // A closed channel means the client went away; stop pretending to stream.
             if tx.send(Frame::data(frame)).await.is_err() {
@@ -683,15 +736,19 @@ mod tests {
             resolve_output_tokens(&json!({"max_completion_tokens": 5}), 8),
             Ok(5)
         );
-        // Integral floats are accepted like the Python mock; `true` never is.
+        // Integral floats are accepted like the Python mock; `null` falls back; `true` never does.
         assert_eq!(resolve_output_tokens(&json!({"max_tokens": 4.0}), 8), Ok(4));
+        assert_eq!(resolve_output_tokens(&json!({"max_tokens": null}), 8), Ok(8));
+        assert_eq!(
+            resolve_output_tokens(&json!({"max_tokens": null, "max_completion_tokens": 3}), 8),
+            Ok(3)
+        );
         for bad in [
             json!({"max_tokens": 0}),
             json!({"max_tokens": -1}),
             json!({"max_tokens": 4.5}),
             json!({"max_tokens": true}),
             json!({"max_tokens": "8"}),
-            json!({"max_tokens": null}),
             json!({"max_tokens": MAX_OUTPUT_TOKENS + 1}),
         ] {
             assert!(
@@ -771,6 +828,7 @@ mod tests {
         assert!(config().validate().is_ok());
         for mutate in [
             |c: &mut MockConfig| c.ttft_ms = -1.0,
+            |c: &mut MockConfig| c.ttft_ms = 1e30,
             |c: &mut MockConfig| c.itl_ms = f64::NAN,
             |c: &mut MockConfig| c.prefix_factor = f64::INFINITY,
             |c: &mut MockConfig| c.output_tokens = 0,

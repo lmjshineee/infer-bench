@@ -204,6 +204,9 @@ fn scenario_from_mapping(mapping: &Mapping) -> Result<ScenarioConfig, ScenarioEr
     Ok(scenario)
 }
 
+/// Maximum finite `timeout_s` accepted (1 year), avoiding `Duration::from_secs_f64` overflow.
+pub const MAX_TIMEOUT_SECS: f64 = 86_400.0 * 365.0;
+
 fn validate(scenario: &ScenarioConfig) -> Result<(), ScenarioError> {
     if scenario.num_requests == 0 {
         return Err(ScenarioError::Invalid(format!(
@@ -233,9 +236,12 @@ fn validate(scenario: &ScenarioConfig) -> Result<(), ScenarioError> {
             "max_tokens must be > 0, got 0".to_owned(),
         ));
     }
-    if !scenario.timeout_s.is_finite() || scenario.timeout_s <= 0.0 {
+    if !scenario.timeout_s.is_finite()
+        || scenario.timeout_s <= 0.0
+        || scenario.timeout_s > MAX_TIMEOUT_SECS
+    {
         return Err(ScenarioError::Invalid(format!(
-            "timeout_s must be > 0, got {}",
+            "timeout_s must be a finite number in (0, {MAX_TIMEOUT_SECS}], got {}",
             scenario.timeout_s
         )));
     }
@@ -264,9 +270,15 @@ pub fn validate_extra_headers(headers: &BTreeMap<String, String>) -> Result<(), 
                 "extra_headers header name must be a non-empty string".to_owned(),
             ));
         }
-        if name.contains('\r') || name.contains('\n') || value.contains('\r') || value.contains('\n') {
+        if name.contains('\r')
+            || name.contains('\n')
+            || name.contains('\0')
+            || value.contains('\r')
+            || value.contains('\n')
+            || value.contains('\0')
+        {
             return Err(ScenarioError::Invalid(
-                "extra_headers must not contain CR or LF characters".to_owned(),
+                "extra_headers must not contain CR, LF, or NUL characters".to_owned(),
             ));
         }
     }
@@ -442,10 +454,19 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    /// Uniform index in `0..bound` (Lemire's multiply-high reduction, no modulo bias).
+    /// Uniform index in `0..bound` via rejection sampling (matches Python and C++).
     fn below(&mut self, bound: usize) -> usize {
-        let bound = bound as u64;
-        ((self.next_u64() as u128 * bound as u128) >> 64) as usize
+        if bound <= 1 {
+            return 0;
+        }
+        let bound64 = bound as u64;
+        let limit = u64::MAX - (u64::MAX % bound64);
+        loop {
+            let value = self.next_u64();
+            if value < limit {
+                return (value % bound64) as usize;
+            }
+        }
     }
 }
 

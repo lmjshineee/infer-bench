@@ -1,8 +1,9 @@
-"""CLI entrypoint for infer-bench (T03 + V2B + V4 + V5 + V6 + V7).
+"""CLI entrypoint for infer-bench (T03 + V2B–V8).
 
-Implements the subcommands from SPEC §4, §7, §9, §10, §11 & §12
-(``engines`` / ``mock`` / ``probe`` / ``run`` / ``compare`` / ``suite`` / ``sweep`` /
-``parity`` / ``report`` / ``ci-gate``).
+Implements the subcommands from SPEC §4 & V2B–V8
+(``engines`` / ``mock`` / ``profile`` / ``probe`` / ``run`` / ``compare`` / ``suite`` /
+``sweep`` / ``ladder`` / ``parity`` / ``parity-ladder`` / ``calibrate`` / ``report`` /
+``ci-gate``).
 
 Exit-code contract:
 
@@ -20,17 +21,19 @@ import asyncio
 import getpass
 import json
 import math
+import os
 import signal
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
 import yaml
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.calibration_dashboard import detect_calibration_report, write_calibration_html
 from infer_bench.calibrator import (
     DEFAULT_OBJECTIVE_METRICS,
@@ -59,7 +62,7 @@ from infer_bench.engines import (
     run_with_engine,
     serve_mock_subprocess,
 )
-from infer_bench.ladder_runner import load_ladder_traces
+from infer_bench.ladder_runner import load_ladder_traces, run_concurrency_ladder
 from infer_bench.mock_server import MockSSEServer
 from infer_bench.parity_dashboard import detect_parity_report, write_parity_html
 from infer_bench.profiles import (
@@ -125,6 +128,67 @@ class _ArgumentParser(argparse.ArgumentParser):
 # --------------------------------------------------------------------------- parser
 
 
+def _add_connection_args(
+    subparser: argparse.ArgumentParser,
+    *,
+    target_help: str,
+) -> None:
+    subparser.add_argument(
+        "--profile",
+        default=None,
+        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
+    )
+    subparser.add_argument("--target", default=None, help=target_help)
+    subparser.add_argument("--api-key", default=None, help="bearer token sent to the target")
+    subparser.add_argument(
+        "--api-key-env",
+        default=None,
+        help="read bearer token from the named environment variable",
+    )
+
+
+def _add_sim_engine_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--max-batch",
+        type=int,
+        default=8,
+        help="llm_server engine.maxBatchSize (default: 8)",
+    )
+    subparser.add_argument(
+        "--prefill-chunk",
+        type=int,
+        default=512,
+        help="llm_server engine.prefillChunkSize (default: 512)",
+    )
+    subparser.add_argument(
+        "--max-batched-tokens",
+        type=int,
+        default=4096,
+        help="llm_server engine.maxNumBatchedTokens (default: 4096)",
+    )
+    subparser.add_argument(
+        "--kv-blocks",
+        type=int,
+        default=2048,
+        help="llm_server engine.kv.totalBlocks (default: 2048)",
+    )
+    subparser.add_argument(
+        "--block-size",
+        type=int,
+        default=16,
+        help="llm_server engine.kv.blockSize (default: 16)",
+    )
+
+
+def _add_parity_rule_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--max-makespan-err-pct", type=float, default=None)
+    subparser.add_argument("--max-ttft-p50-err-pct", type=float, default=None)
+    subparser.add_argument("--max-ttft-p95-err-pct", type=float, default=None)
+    subparser.add_argument("--max-tpot-p50-err-pct", type=float, default=None)
+    subparser.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
+    subparser.add_argument("--max-throughput-err-pct", type=float, default=None)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``infer-bench`` argument parser (SPEC §4 contract)."""
     parser = _ArgumentParser(
@@ -134,7 +198,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{engines,mock,profile,probe,run,compare,suite,sweep,parity,report,ci-gate}",
+        metavar=(
+            "{engines,mock,profile,probe,run,compare,suite,sweep,ladder,"
+            "parity,parity-ladder,calibrate,report,ci-gate}"
+        ),
     )
 
     engines = subparsers.add_parser(
@@ -246,21 +313,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="probe an OpenAI-compatible or llama-server target endpoint",
         description="Inspect /v1/models and optional /health & /slots on a target server.",
     )
-    probe.add_argument(
-        "--profile",
-        default=None,
-        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
-    )
-    probe.add_argument(
-        "--target",
-        default=None,
-        help="base URL of the target server (optional when --profile is set)",
-    )
-    probe.add_argument("--api-key", default=None, help="bearer token sent to the target")
-    probe.add_argument(
-        "--api-key-env",
-        default=None,
-        help="read bearer token from the named environment variable",
+    _add_connection_args(
+        probe,
+        target_help="base URL of the target server (optional when --profile is set)",
     )
     probe.add_argument(
         "--timeout",
@@ -283,23 +338,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = subparsers.add_parser("run", help="run a load test from a YAML scenario")
     run.add_argument("--scenario", required=True, help="path to the scenario YAML file")
-    run.add_argument(
-        "--profile",
-        default=None,
-        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
-    )
-    run.add_argument(
-        "--target",
-        default=None,
-        help="base URL of the target server (optional when --profile is set)",
+    _add_connection_args(
+        run,
+        target_help="base URL of the target server (optional when --profile is set)",
     )
     run.add_argument("--out", required=True, help="path of the JSON report to write")
-    run.add_argument("--api-key", default=None, help="bearer token sent to the target")
-    run.add_argument(
-        "--api-key-env",
-        default=None,
-        help="read bearer token from the named environment variable",
-    )
     run.add_argument(
         "--engine",
         choices=RUN_ENGINE_CHOICES,
@@ -378,6 +421,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.01,
         help="allowed candidate error rate ratio (default: 0.01)",
     )
+    compare.add_argument(
+        "--json-out",
+        default=None,
+        help="optional output path for CompareResult JSON (consumable by ci-gate)",
+    )
 
     suite = subparsers.add_parser(
         "suite",
@@ -386,21 +434,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     suite.add_argument("--config", required=True, help="path to the suite YAML file")
     suite.add_argument("--out-dir", required=True, help="directory for suite artifacts")
-    suite.add_argument(
-        "--profile",
-        default=None,
-        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
-    )
-    suite.add_argument(
-        "--target",
-        default=None,
-        help="base URL override for all cases (defaults to profile or suite YAML target)",
-    )
-    suite.add_argument("--api-key", default=None, help="bearer token sent to the target")
-    suite.add_argument(
-        "--api-key-env",
-        default=None,
-        help="read bearer token from the named environment variable",
+    _add_connection_args(
+        suite,
+        target_help="base URL override for all cases (defaults to profile or suite YAML target)",
     )
 
     sweep = subparsers.add_parser(
@@ -410,16 +446,6 @@ def build_parser() -> argparse.ArgumentParser:
         "write JSON/Markdown capacity reports.",
     )
     sweep.add_argument("--scenario", required=True, help="path to the scenario YAML file")
-    sweep.add_argument(
-        "--profile",
-        default=None,
-        help="saved target profile name from ~/.config/infer-bench/profiles.yaml",
-    )
-    sweep.add_argument(
-        "--target",
-        default=None,
-        help="base URL of the target server (optional when --profile is set)",
-    )
     sweep.add_argument(
         "--concurrencies",
         required=True,
@@ -437,11 +463,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="explicit path to a native run engine binary",
     )
-    sweep.add_argument("--api-key", default=None, help="bearer token sent to the target")
-    sweep.add_argument(
-        "--api-key-env",
-        default=None,
-        help="read bearer token from the named environment variable",
+    _add_connection_args(
+        sweep,
+        target_help="base URL of the target server (optional when --profile is set)",
     )
     sweep.add_argument(
         "--max-ttft-p95-ms",
@@ -473,6 +497,57 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop after the first failing step when higher steps remain",
     )
 
+    ladder = subparsers.add_parser(
+        "ladder",
+        help="collect per-request real BenchmarkTrace artifacts across concurrency steps",
+        description="Run a concurrency ladder against a target server and write manifest.json.",
+    )
+    ladder.add_argument("--scenario", required=True, help="path to the scenario YAML file")
+    ladder.add_argument(
+        "--concurrencies",
+        required=True,
+        help="comma-separated positive concurrency steps (for example: 1,2,4,8)",
+    )
+    ladder.add_argument("--out-dir", required=True, help="directory for ladder artifacts")
+    _add_connection_args(
+        ladder,
+        target_help="base URL of the target server (optional when --profile is set)",
+    )
+    ladder.add_argument(
+        "--dataset",
+        default=None,
+        help="optional JSONL dataset path (OpenAI/ShareGPT/prompt)",
+    )
+    ladder.add_argument(
+        "--dataset-bucket",
+        choices=("short", "medium", "long"),
+        default=None,
+        help="optional prompt length bucket filter when --dataset is set",
+    )
+    ladder.add_argument(
+        "--shared-prefix",
+        default="",
+        help="shared prefix string injected according to scenario.shared_prefix_ratio",
+    )
+    ladder.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="optional sampling temperature forwarded in request JSON",
+    )
+    ladder.add_argument(
+        "--cache-prompt",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="explicitly pass cache_prompt true/false in request JSON (for llama-server)",
+    )
+    ladder.add_argument(
+        "--ttft-mode",
+        choices=("first_non_empty", "content_only"),
+        default="first_non_empty",
+        help="TTFT trigger rule in real_target mode (default: first_non_empty)",
+    )
+
     parity = subparsers.add_parser(
         "parity",
         help="replay real trace(s) through llm_server and generate a Real-vs-Sim parity report",
@@ -500,36 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="measured-m5-q4-0.5b",
         help="llm_server cost profile id (default: measured-m5-q4-0.5b)",
     )
-    parity.add_argument(
-        "--max-batch",
-        type=int,
-        default=8,
-        help="llm_server engine.maxBatchSize (default: 8)",
-    )
-    parity.add_argument(
-        "--prefill-chunk",
-        type=int,
-        default=512,
-        help="llm_server engine.prefillChunkSize (default: 512)",
-    )
-    parity.add_argument(
-        "--max-batched-tokens",
-        type=int,
-        default=4096,
-        help="llm_server engine.maxNumBatchedTokens (default: 4096)",
-    )
-    parity.add_argument(
-        "--kv-blocks",
-        type=int,
-        default=2048,
-        help="llm_server engine.kv.totalBlocks (default: 2048)",
-    )
-    parity.add_argument(
-        "--block-size",
-        type=int,
-        default=16,
-        help="llm_server engine.kv.blockSize (default: 16)",
-    )
+    _add_sim_engine_args(parity)
     parity.add_argument(
         "--default-prefix-tokens",
         type=int,
@@ -543,12 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional output path to also render standalone HTML/SVG parity dashboard",
     )
     parity.add_argument("--api-key", default=None, help="optional secret to redact from outputs")
-    parity.add_argument("--max-makespan-err-pct", type=float, default=None)
-    parity.add_argument("--max-ttft-p50-err-pct", type=float, default=None)
-    parity.add_argument("--max-ttft-p95-err-pct", type=float, default=None)
-    parity.add_argument("--max-tpot-p50-err-pct", type=float, default=None)
-    parity.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
-    parity.add_argument("--max-throughput-err-pct", type=float, default=None)
+    _add_parity_rule_args(parity)
 
     parity_ladder = subparsers.add_parser(
         "parity-ladder",
@@ -570,33 +611,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="measured-m5-q4-0.5b",
         help="llm_server cost profile id (default: measured-m5-q4-0.5b)",
     )
-    parity_ladder.add_argument(
-        "--max-batch", type=int, default=8, help="llm_server engine.maxBatchSize (default: 8)"
-    )
-    parity_ladder.add_argument(
-        "--prefill-chunk",
-        type=int,
-        default=512,
-        help="llm_server engine.prefillChunkSize (default: 512)",
-    )
-    parity_ladder.add_argument(
-        "--max-batched-tokens",
-        type=int,
-        default=4096,
-        help="llm_server engine.maxNumBatchedTokens (default: 4096)",
-    )
-    parity_ladder.add_argument(
-        "--kv-blocks",
-        type=int,
-        default=2048,
-        help="llm_server engine.kv.totalBlocks (default: 2048)",
-    )
-    parity_ladder.add_argument(
-        "--block-size",
-        type=int,
-        default=16,
-        help="llm_server engine.kv.blockSize (default: 16)",
-    )
+    _add_sim_engine_args(parity_ladder)
     parity_ladder.add_argument(
         "--default-prefix-tokens",
         type=int,
@@ -606,12 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
     parity_ladder.add_argument("--title", default=None)
     parity_ladder.add_argument("--html-out", default=None)
     parity_ladder.add_argument("--api-key", default=None)
-    parity_ladder.add_argument("--max-makespan-err-pct", type=float, default=None)
-    parity_ladder.add_argument("--max-ttft-p50-err-pct", type=float, default=None)
-    parity_ladder.add_argument("--max-ttft-p95-err-pct", type=float, default=None)
-    parity_ladder.add_argument("--max-tpot-p50-err-pct", type=float, default=None)
-    parity_ladder.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
-    parity_ladder.add_argument("--max-throughput-err-pct", type=float, default=None)
+    _add_parity_rule_args(parity_ladder)
 
     calibrate = subparsers.add_parser(
         "calibrate",
@@ -650,29 +660,24 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--tunable-param", action="append", default=None)
     calibrate.add_argument("--objective-metric", action="append", default=None)
     calibrate.add_argument("--max-evaluations", type=int, default=40)
-    calibrate.add_argument("--max-batch", type=int, default=8)
-    calibrate.add_argument("--prefill-chunk", type=int, default=512)
-    calibrate.add_argument("--max-batched-tokens", type=int, default=4096)
-    calibrate.add_argument("--kv-blocks", type=int, default=2048)
-    calibrate.add_argument("--block-size", type=int, default=16)
+    _add_sim_engine_args(calibrate)
     calibrate.add_argument("--title", default=None)
     calibrate.add_argument("--html-out", default=None)
     calibrate.add_argument("--api-key", default=None)
-    calibrate.add_argument("--max-makespan-err-pct", type=float, default=None)
-    calibrate.add_argument("--max-ttft-p50-err-pct", type=float, default=None)
-    calibrate.add_argument("--max-ttft-p95-err-pct", type=float, default=None)
-    calibrate.add_argument("--max-tpot-p50-err-pct", type=float, default=None)
-    calibrate.add_argument("--max-e2e-p95-err-pct", type=float, default=None)
-    calibrate.add_argument("--max-throughput-err-pct", type=float, default=None)
-
+    _add_parity_rule_args(calibrate)
 
     report = subparsers.add_parser(
         "report",
-        help="render an offline HTML/SVG dashboard from run, suite, sweep, or parity JSON",
+        help=(
+            "render an offline HTML/SVG dashboard from run, suite, sweep, "
+            "parity, or calibration JSON"
+        ),
         description="Generate a zero-dependency standalone HTML5 + inline SVG report.",
     )
     report.add_argument(
-        "--input", required=True, help="path to run/suite/sweep/parity JSON report"
+        "--input",
+        required=True,
+        help="path to run/suite/sweep/parity/calibration JSON report",
     )
     report.add_argument("--out", required=True, help="output path for standalone HTML report")
     report.add_argument(
@@ -735,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
             return _fail(_redact_api_key(str(exc), secret))
         if effective_argv and effective_argv[0] in (
             "sweep",
+            "ladder",
             "report",
             "ci-gate",
             "probe",
@@ -747,31 +753,41 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_usage(sys.stderr)
         return _fail(_redact_api_key(str(exc), secret))
 
-    if args.command == "engines":
-        return _cmd_engines(args)
-    if args.command == "mock":
-        return _cmd_mock(args)
-    if args.command == "profile":
-        return _cmd_profile(args)
-    if args.command == "probe":
-        return _cmd_probe(args)
-    if args.command == "run":
-        return _cmd_run(args)
-    if args.command == "suite":
-        return _cmd_suite(args)
-    if args.command == "sweep":
-        return _cmd_sweep(args)
-    if args.command == "parity":
-        return _cmd_parity(args)
-    if args.command == "parity-ladder":
-        return _cmd_parity_ladder(args)
-    if args.command == "calibrate":
-        return _cmd_calibrate(args)
-    if args.command == "report":
-        return _cmd_report(args)
-    if args.command == "ci-gate":
-        return _cmd_ci_gate(args)
-    return _cmd_compare(args)
+    try:
+        if args.command == "engines":
+            return _cmd_engines(args)
+        if args.command == "mock":
+            return _cmd_mock(args)
+        if args.command == "profile":
+            return _cmd_profile(args)
+        if args.command == "probe":
+            return _cmd_probe(args)
+        if args.command == "run":
+            return _cmd_run(args)
+        if args.command == "suite":
+            return _cmd_suite(args)
+        if args.command == "sweep":
+            return _cmd_sweep(args)
+        if args.command == "ladder":
+            return _cmd_ladder(args)
+        if args.command == "parity":
+            return _cmd_parity(args)
+        if args.command == "parity-ladder":
+            return _cmd_parity_ladder(args)
+        if args.command == "calibrate":
+            return _cmd_calibrate(args)
+        if args.command == "report":
+            return _cmd_report(args)
+        if args.command == "ci-gate":
+            return _cmd_ci_gate(args)
+        return _cmd_compare(args)
+    except KeyboardInterrupt:
+        return _fail("interrupted")
+    except Exception as exc:
+        effective_argv = sys.argv[1:] if argv is None else argv
+        secret = _extract_api_key(effective_argv)
+        detail = _single_line(str(exc) or type(exc).__name__)
+        return _fail(_redact_api_key(detail, secret))
 
 
 def _fail(message: str) -> int:
@@ -843,7 +859,7 @@ def _cmd_mock(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             # Ctrl+C is a requested shutdown, not an error.
             print("infer-bench mock: stopped", file=sys.stderr)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return _fail(f"cannot serve on {args.host}:{args.port}: {exc}")
         return EXIT_OK
 
@@ -943,10 +959,11 @@ def _scenario_path_with_headers(
     }
     with tempfile.TemporaryDirectory(prefix="infer-bench-profile-") as tmp_dir:
         temp_path = Path(tmp_dir) / Path(scenario_path).name
-        temp_path.write_text(
-            yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
+        content = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temp_path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
         yield temp_path
 
 
@@ -1102,9 +1119,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     try:
         scenario = load_scenario(args.scenario)
     except FileNotFoundError:
-        return _fail(f"scenario file not found: {args.scenario}")
+        return _fail(
+            _redact_api_key(f"scenario file not found: {args.scenario}", effective_api_key)
+        )
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        return _fail(f"invalid scenario {args.scenario}: {exc}")
+        detail = _single_line(f"invalid scenario {args.scenario}: {exc}")
+        return _fail(_redact_api_key(detail, effective_api_key))
 
     real_mode = _uses_real_target_mode(args)
     if real_mode:
@@ -1163,10 +1183,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 )
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            report_text = json.dumps(trace.report.to_dict(), indent=2, ensure_ascii=False) + "\n"
-            out_path.write_text(
-                _redact_api_key(report_text, effective_api_key), encoding="utf-8"
+            report_payload = redact_value(trace.report.to_dict(), effective_api_key)
+            report_text = _redact_api_key(
+                json.dumps(report_payload, indent=2, ensure_ascii=False) + "\n",
+                effective_api_key,
             )
+            out_path.write_text(report_text, encoding="utf-8")
             if args.trace_out is not None:
                 write_trace(trace, args.trace_out, api_key=effective_api_key)
         except KeyboardInterrupt:
@@ -1175,7 +1197,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             detail = _single_line(f"benchmark run failed: {exc}")
             return _fail(_redact_api_key(detail, effective_api_key))
 
-        _print_report_summary(trace.report, engine_name="python (real-target)")
+        _print_report_summary(
+            trace.report, engine_name="python (real-target)", api_key=effective_api_key
+        )
         print(_redact_api_key(f"report written to: {out_path}", effective_api_key))
         if args.trace_out is not None:
             print(_redact_api_key(f"trace written to: {args.trace_out}", effective_api_key))
@@ -1184,7 +1208,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     try:
         engine = resolve_engine(args.engine, mode="run", engine_bin=args.engine_bin)
     except (EngineUnavailableError, ValueError) as exc:
-        return _fail(str(exc))
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
 
     out_path = Path(args.out)
     engine_target = _normalize_engine_target(effective_target)
@@ -1202,7 +1226,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except (EngineUnavailableError, EngineExecutionError, OSError, ValueError) as exc:
         return _fail(_redact_api_key(f"benchmark run failed: {exc}", effective_api_key))
 
-    _print_report_summary(report, engine_name=engine.name)
+    _print_report_summary(report, engine_name=engine.name, api_key=effective_api_key)
     print(_redact_api_key(f"report written to: {out_path}", effective_api_key))
     return EXIT_OK
 
@@ -1217,13 +1241,16 @@ def _format_stats_row(name: str, stats: LatencyStats | None) -> str:
 
 
 def _print_report_summary(
-    report: BenchmarkReport, *, engine_name: str | None = None
+    report: BenchmarkReport,
+    *,
+    engine_name: str | None = None,
+    api_key: str | None = None,
 ) -> None:
     print("=" * _RULE_WIDTH)
-    print(f"{'scenario':<20}{report.scenario}")
+    print(f"{'scenario':<20}{_redact_api_key(report.scenario, api_key)}")
     if engine_name is not None:
         print(f"{'engine':<20}{engine_name}")
-    print(f"{'target':<20}{report.target_url}")
+    print(f"{'target':<20}{_redact_api_key(report.target_url, api_key)}")
     print(f"{'duration':<20}{report.duration_s:.3f} s")
     print(f"{'requests':<20}{report.total_requests} total, ", end="")
     print(f"{report.completed_requests} ok, {report.failed_requests} failed")
@@ -1239,7 +1266,11 @@ def _print_report_summary(
         print(_format_stats_row(name, stats))
     if report.errors:
         print("-" * _RULE_WIDTH)
-        print("errors: " + ", ".join(f"{kind}={count}" for kind, count in report.errors.items()))
+        errors_text = ", ".join(
+            f"{_redact_api_key(str(kind), api_key)}={count}"
+            for kind, count in report.errors.items()
+        )
+        print("errors: " + errors_text)
     print("=" * _RULE_WIDTH)
 
 
@@ -1349,8 +1380,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         args.max_throughput_drop_pct,
         args.max_error_rate,
     )
-    if any(threshold < 0 for threshold in thresholds):
-        return _fail("SLO thresholds must be >= 0")
+    if any(not math.isfinite(threshold) or threshold < 0 for threshold in thresholds):
+        return _fail("SLO thresholds must be finite numbers >= 0")
 
     rules = CompareRules(
         max_ttft_p95_pct=args.max_ttft_p95_pct,
@@ -1366,6 +1397,18 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
     result = compare_reports(baseline, candidate, rules)
     _print_compare_summary(baseline, candidate, rules, result)
+    if args.json_out is not None:
+        json_out_path = Path(args.json_out)
+        try:
+            json_out_path.parent.mkdir(parents=True, exist_ok=True)
+            json_out_path.write_text(
+                json.dumps(result.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
+                + "\n",
+                encoding="utf-8",
+            )
+        except (OSError, ValueError) as exc:
+            return _fail(f"cannot write compare JSON {json_out_path}: {exc}")
+        print(f"compare json written to: {json_out_path}")
     return EXIT_OK if result.passed else EXIT_SLO_REGRESSION
 
 
@@ -1373,7 +1416,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 
 def _redact_api_key(message: str, api_key: str | None) -> str:
-    return message.replace(api_key, "***") if api_key else message
+    return redact_text(message, api_key)
 
 
 def _single_line(message: str) -> str:
@@ -1392,7 +1435,7 @@ def _extract_api_key(argv: list[str]) -> str | None:
 def _cmd_suite(args: argparse.Namespace) -> int:
     effective_api_key: str | None = args.api_key
     try:
-        effective_target, effective_api_key, _profile_headers = resolve_connection(
+        effective_target, effective_api_key, profile_headers = resolve_connection(
             target=args.target,
             api_key=args.api_key,
             api_key_env=args.api_key_env,
@@ -1417,16 +1460,37 @@ def _cmd_suite(args: argparse.Namespace) -> int:
             )
         )
 
+    raw_target = effective_target if effective_target is not None else config.target
     engine_target = (
-        _normalize_engine_target(effective_target) if effective_target is not None else None
+        _normalize_engine_target(raw_target)
+        if isinstance(raw_target, str) and raw_target.strip()
+        else None
     )
     try:
-        report = run_suite(
-            config,
-            out_dir=args.out_dir,
-            target_url=engine_target,
-            api_key=effective_api_key,
-        )
+        with ExitStack() as stack:
+            effective_config = config
+            if profile_headers:
+                rewritten_paths: dict[str, str] = {}
+                updated_cases = []
+                for case in config.cases:
+                    if case.scenario not in rewritten_paths:
+                        loaded_scenario = load_scenario(case.scenario)
+                        temp_path = stack.enter_context(
+                            _scenario_path_with_headers(
+                                case.scenario, loaded_scenario, profile_headers
+                            )
+                        )
+                        rewritten_paths[case.scenario] = str(temp_path)
+                    updated_cases.append(
+                        replace(case, scenario=rewritten_paths[case.scenario])
+                    )
+                effective_config = replace(config, cases=tuple(updated_cases))
+            report = run_suite(
+                effective_config,
+                out_dir=args.out_dir,
+                target_url=engine_target,
+                api_key=effective_api_key,
+            )
     except KeyboardInterrupt:
         return _fail("benchmark suite interrupted before artifacts were written")
     except (
@@ -1529,7 +1593,70 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return EXIT_OK if report.max_safe_concurrency is not None else EXIT_SLO_REGRESSION
 
 
-# --------------------------------------------------------------------------- parity
+# --------------------------------------------------------------------------- ladder & parity
+
+
+def _cmd_ladder(args: argparse.Namespace) -> int:
+    effective_api_key: str | None = args.api_key
+    try:
+        effective_target, effective_api_key, profile_headers = resolve_connection(
+            target=args.target,
+            api_key=args.api_key,
+            api_key_env=args.api_key_env,
+            profile_name=args.profile,
+            require_target=True,
+        )
+        assert effective_target is not None
+        scenario = load_scenario(args.scenario)
+        if args.dataset is None and (args.dataset_bucket is not None or args.shared_prefix):
+            raise ValueError("--dataset-bucket and --shared-prefix require --dataset")
+        samples = None
+        if args.dataset is not None:
+            loaded_samples, _summary = load_jsonl_dataset(args.dataset)
+            samples = sample_dataset(
+                loaded_samples,
+                count=scenario.num_requests,
+                seed=scenario.seed,
+                bucket=args.dataset_bucket,
+                shared_prefix_ratio=scenario.shared_prefix_ratio,
+                shared_prefix=args.shared_prefix,
+            )
+        effective_scenario = (
+            replace(
+                scenario,
+                extra_headers=_merge_headers(profile_headers, scenario.extra_headers),
+            )
+            if profile_headers
+            else scenario
+        )
+        manifest = asyncio.run(
+            run_concurrency_ladder(
+                effective_scenario,
+                args.concurrencies,
+                args.out_dir,
+                target_url=_normalize_engine_target(effective_target),
+                api_key=effective_api_key,
+                samples=samples,
+                temperature=args.temperature,
+                cache_prompt=args.cache_prompt,
+                ttft_mode=args.ttft_mode,
+                dataset_path=str(args.dataset) if args.dataset is not None else None,
+            )
+        )
+    except KeyboardInterrupt:
+        return _fail("concurrency ladder interrupted before manifest was written")
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
+
+    manifest_path = Path(args.out_dir) / "manifest.json"
+    summary_lines = [
+        f"scenario: {manifest.scenario}",
+        f"concurrencies: {','.join(str(c) for c in manifest.concurrencies)}",
+        f"steps completed: {len(manifest.steps)}",
+        f"manifest written to: {manifest_path}",
+    ]
+    sys.stdout.write(_redact_api_key("\n".join(summary_lines) + "\n", effective_api_key))
+    return EXIT_OK
 
 
 def _parse_parity_steps(raw_steps: list[str]) -> dict[int, Path]:

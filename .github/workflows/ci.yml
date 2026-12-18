@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install C++ toolchain and libcurl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libcurl4-openssl-dev
+
+      - name: Set up uv and Python environment
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and test Rust engine
+        run: |
+          cargo build --release --manifest-path engines/rust/Cargo.toml
+          cargo test --release --manifest-path engines/rust/Cargo.toml
+
+      - name: Build and test C++20 engine
+        run: |
+          make -C engines/cpp CXX=clang++
+          make -C engines/cpp CXX=clang++ test
+
+      - name: Lint Python code
+        run: uv run ruff check .
+
+      - name: Run unit and acceptance tests
+        run: uv run pytest -q
+
+      - name: Run cross-engine and audit suites
+        run: |
+          uv run python scripts/v3_chaos_arena.py --engines python,rust,cpp
+          uv run python scripts/v6_e2e_redteam.py
+          uv run python scripts/v7_sim_parity_audit.py
+          uv run python scripts/v8_calibration_audit.py

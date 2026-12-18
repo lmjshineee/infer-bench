@@ -33,6 +33,14 @@ ALLOWED_COST_MODEL_KEYS = (
     "decodeFlopsPerSecond",
 )
 _ALLOWED_COST_KEY_SET = frozenset(ALLOWED_COST_MODEL_KEYS)
+_POSITIVE_COST_MODEL_KEYS = frozenset(
+    {
+        "prefillMsPerToken",
+        "decodeMsPerRequest",
+        "decodeFlopsPerRequest",
+        "decodeFlopsPerSecond",
+    }
+)
 
 _METRIC_ORDER = (
     "makespan_ms",
@@ -331,6 +339,7 @@ def run_llm_server_replay(
             "totalBlocks": _require_positive_int(kv_blocks, "kv_blocks"),
         },
     }
+    has_cost_overrides = False
     if cost_overrides is not None:
         if not isinstance(cost_overrides, Mapping):
             raise ValueError("cost_overrides must be a mapping of cost model keys to floats")
@@ -342,8 +351,19 @@ def run_llm_server_replay(
                 )
             if not _is_finite_number(value):
                 raise ValueError(f"cost_overrides[{key!r}] must be a finite number, got {value!r}")
-            normalized_cost[key] = float(value)
+            numeric_value = float(value)
+            if key in _POSITIVE_COST_MODEL_KEYS:
+                if numeric_value <= 0.0:
+                    raise ValueError(
+                        f"cost_overrides[{key!r}] must be > 0, got {value!r}"
+                    )
+            elif numeric_value < 0.0:
+                raise ValueError(
+                    f"cost_overrides[{key!r}] must be >= 0, got {value!r}"
+                )
+            normalized_cost[key] = numeric_value
         if normalized_cost:
+            has_cost_overrides = True
             engine_payload["cost"] = normalized_cost
     timeout_seconds = _require_positive_number(timeout_s, "timeout_s")
 
@@ -426,6 +446,11 @@ def run_llm_server_replay(
     if not isinstance(cost_model_raw, str) or not cost_model_raw.strip():
         raise ValueError("llm_server replay output must include a non-empty costModelVersion")
     cost_model_version = cost_model_raw.strip()
+    if has_cost_overrides and "+override" not in cost_model_version:
+        raise ValueError(
+            f"llm_server replay did not confirm cost overrides in costModelVersion: "
+            f"{cost_model_version!r}"
+        )
 
     runs_raw = raw_output.get("runs")
     if not isinstance(runs_raw, list) or not runs_raw:
@@ -449,6 +474,12 @@ def run_llm_server_replay(
         if strategy in snapshots:
             raise ValueError(f"duplicate strategy in replay output: {strategy!r}")
         snapshots[strategy] = _snapshot_from_summary(strategy, summary_raw, cost_model_version)
+
+    unexpected_schedulers = [s for s in snapshots if s not in scheduler_list]
+    if unexpected_schedulers:
+        raise ValueError(
+            f"llm_server replay output returned unrequested scheduler(s): {unexpected_schedulers}"
+        )
 
     return snapshots
 
@@ -632,6 +663,8 @@ def _peak_concurrency(
     best_value: float | None = None
     for step in steps:
         value = float(selector(step))
+        if not math.isfinite(value) or value <= 0.0:
+            continue
         if best_value is None or value > best_value:
             best_concurrency = step.concurrency
             best_value = value

@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from infer_bench._redaction import redact_text
 from infer_bench.schemas import (
     CiGateSummary,
     ParityReport,
@@ -19,7 +20,8 @@ from infer_bench.schemas import (
 )
 
 _XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>'
-_COMPARE_FIELDS = frozenset({"passed", "failures", "metrics"})
+_COMPARE_FIELDS_METRICS = frozenset({"passed", "failures", "metrics"})
+_COMPARE_FIELDS_DELTAS = frozenset({"passed", "failures", "deltas"})
 _PARITY_MARKERS = frozenset({"measured_source", "simulated_source", "cost_model_version"})
 _SUITE_MARKERS = frozenset({"results", "engines", "rounds"})
 _SWEEP_MARKERS = frozenset({"steps", "concurrencies", "rules"})
@@ -32,9 +34,7 @@ class _JUnitCase:
 
 
 def _redact(text: str, api_key: str | None) -> str:
-    if api_key:
-        return text.replace(api_key, "***")
-    return text
+    return redact_text(text, api_key)
 
 
 def _sanitize_text(text: str) -> str:
@@ -119,6 +119,12 @@ def _suite_case_messages(result: SuiteCaseResult) -> list[str]:
     return messages
 
 
+def _compare_metrics_dict(payload: dict[str, Any]) -> Any:
+    if "metrics" in payload:
+        return payload["metrics"]
+    return payload.get("deltas")
+
+
 def _detect_kind(payload: dict[str, Any]) -> str:
     has_parity = any(key in payload for key in _PARITY_MARKERS)
     has_suite = any(key in payload for key in _SUITE_MARKERS)
@@ -135,7 +141,7 @@ def _detect_kind(payload: dict[str, Any]) -> str:
         return "suite"
     if has_sweep:
         return "sweep"
-    if all(key in payload for key in _COMPARE_FIELDS):
+    if _COMPARE_FIELDS_METRICS.issubset(payload) or _COMPARE_FIELDS_DELTAS.issubset(payload):
         return "compare"
     raise ValueError("unrecognized CI gate payload structure")
 
@@ -189,15 +195,19 @@ def evaluate_ci_gate(
         if not isinstance(failures_raw, list):
             raise ValueError("compare.failures must be a list")
         failures = [_clean_text(item, api_key) for item in failures_raw]
-        metrics = payload["metrics"]
+        metrics = _compare_metrics_dict(payload)
         if not isinstance(metrics, dict):
-            raise ValueError("compare.metrics must be a dict")
+            field_name = "metrics" if "metrics" in payload else "deltas"
+            raise ValueError(f"compare.{field_name} must be a dict")
+        if not passed and not failures:
+            failures = [_clean_text("compare gate failed", api_key)]
+        failed_checks = 0 if passed else len(failures)
         return CiGateSummary(
             kind="compare",
             title=_clean_text("Compare gate", api_key),
             passed=passed,
-            total_checks=max(len(metrics), len(failures), 1),
-            failed_checks=len(failures),
+            total_checks=max(len(metrics), failed_checks, 1),
+            failed_checks=failed_checks,
             failures=failures,
         )
 
@@ -213,12 +223,17 @@ def evaluate_ci_gate(
             failures.extend(
                 _clean_text(message, api_key) for message in _suite_case_messages(result)
             )
+        failed_checks = sum(1 for result in report.results if not result.passed)
+        if not report.passed and failed_checks == 0:
+            if not failures:
+                failures = [_clean_text("suite gate failed", api_key)]
+            failed_checks = 1
         return CiGateSummary(
             kind="suite",
             title=_clean_text(report.name or "Suite", api_key),
             passed=report.passed,
-            total_checks=len(report.results),
-            failed_checks=sum(1 for result in report.results if not result.passed),
+            total_checks=max(len(report.results), failed_checks, 1),
+            failed_checks=failed_checks,
             failures=failures,
         )
 
@@ -232,12 +247,20 @@ def evaluate_ci_gate(
             continue
         messages = list(step.failures) or [f"concurrency {step.concurrency}: SLO check failed"]
         sweep_failures.extend(_clean_text(message, api_key) for message in messages)
+    sweep_passed = sweep_report.max_safe_concurrency is not None
+    failed_checks = sum(1 for step in sweep_report.steps if not step.passed)
+    if not sweep_passed and failed_checks == 0:
+        if not sweep_failures:
+            sweep_failures = [
+                _clean_text("sweep gate failed: no safe concurrency found", api_key)
+            ]
+        failed_checks = 1
     return CiGateSummary(
         kind="sweep",
         title=_clean_text(sweep_report.scenario or "Sweep", api_key),
-        passed=sweep_report.max_safe_concurrency is not None,
-        total_checks=len(sweep_report.steps),
-        failed_checks=sum(1 for step in sweep_report.steps if not step.passed),
+        passed=sweep_passed,
+        total_checks=max(len(sweep_report.steps), failed_checks, 1),
+        failed_checks=failed_checks,
         failures=sweep_failures,
     )
 
@@ -247,7 +270,7 @@ def _compare_cases(
     payload: dict[str, Any],
     api_key: str | None,
 ) -> list[_JUnitCase]:
-    metrics = payload.get("metrics") if isinstance(payload, dict) else None
+    metrics = _compare_metrics_dict(payload) if isinstance(payload, dict) else None
     metric_names = list(metrics.keys()) if isinstance(metrics, dict) else []
     target_cases = max(summary.total_checks, summary.failed_checks, 1)
     cases: list[_JUnitCase] = []
@@ -485,13 +508,13 @@ def render_junit_xml(
             },
         )
         if case.failures:
-            failure_text = case.failures[0]
+            summary_message = "; ".join(case.failures)
             failure = ET.SubElement(
                 testcase,
                 "failure",
-                {"message": failure_text, "type": "failure"},
+                {"message": summary_message, "type": "failure"},
             )
-            failure.text = failure_text
+            failure.text = "\n".join(case.failures)
 
     return _XML_DECLARATION + "\n" + ET.tostring(suite, encoding="unicode") + "\n"
 
@@ -501,7 +524,7 @@ def _append_compare_markdown(
     payload: dict[str, Any],
     api_key: str | None,
 ) -> None:
-    metrics = payload.get("metrics") if isinstance(payload, dict) else None
+    metrics = _compare_metrics_dict(payload) if isinstance(payload, dict) else None
     lines.extend(["", "## Metrics", "", "| Metric | Value |", "| --- | --- |"])
     if isinstance(metrics, dict) and metrics:
         for key in sorted(metrics, key=lambda item: str(item)):

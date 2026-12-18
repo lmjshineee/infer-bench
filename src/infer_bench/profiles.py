@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,11 +13,13 @@ from urllib.parse import urlparse
 
 import yaml
 
+from infer_bench._redaction import is_sensitive_header_name
+
 PROFILES_ENV_VAR = "INFER_BENCH_PROFILES_PATH"
 DEFAULT_PROFILES_PATH = Path.home() / ".config" / "infer-bench" / "profiles.yaml"
 
-_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _ALLOWED_PROFILE_FIELDS = frozenset({"target", "api_key", "api_key_env", "extra_headers"})
 
 
@@ -107,7 +110,7 @@ class TargetProfile:
     def to_public_dict(self) -> dict[str, Any]:
         """Return a secret-free dictionary safe for printing or JSON display."""
         safe_headers = {
-            key: ("***" if key.lower() == "authorization" else value)
+            key: ("***" if is_sensitive_header_name(key) else value)
             for key, value in self.extra_headers.items()
         }
         return {
@@ -140,9 +143,14 @@ def load_profiles(
 ) -> dict[str, TargetProfile]:
     """Load and validate all named profiles from disk; returns empty dict if file is absent."""
     profiles_path = resolve_profiles_path(path, env=env)
+    if profiles_path.is_symlink():
+        raise ValueError(f"profiles file must not be a symlink: {profiles_path}")
     if not profiles_path.exists():
         return {}
-    raw = yaml.safe_load(profiles_path.read_text(encoding="utf-8"))
+    try:
+        raw = yaml.safe_load(profiles_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid profiles YAML in {profiles_path}: {exc}") from exc
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -161,41 +169,46 @@ def load_profiles(
             )
         if "target" not in entry:
             raise ValueError(f"profile {raw_name!r} is missing required field 'target'")
+        extra_headers_raw = entry.get("extra_headers")
         profiles[raw_name] = TargetProfile(
             name=raw_name,
             target=entry["target"],
             api_key=entry.get("api_key"),
             api_key_env=entry.get("api_key_env"),
-            extra_headers=entry.get("extra_headers") or {},
+            extra_headers={} if extra_headers_raw is None else extra_headers_raw,
         )
     return profiles
 
 
 def _write_profiles_file(profiles: Mapping[str, TargetProfile], profiles_path: Path) -> Path:
+    if profiles_path.is_symlink():
+        raise ValueError(f"profiles file must not be a symlink: {profiles_path}")
+    parent_existed = profiles_path.parent.exists()
     profiles_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(profiles_path.parent, 0o700)
-    except OSError:
-        pass
+    if not parent_existed:
+        try:
+            os.chmod(profiles_path.parent, 0o700)
+        except OSError:
+            pass
 
     serialized = yaml.safe_dump(
         {name: profiles[name].to_storage_dict() for name in sorted(profiles)},
         sort_keys=False,
         allow_unicode=True,
     )
-    fd = os.open(
-        profiles_path,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-        0o600,
-    )
+    tmp_path = profiles_path.parent / f".{profiles_path.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(serialized)
-    finally:
-        try:
-            os.chmod(profiles_path, 0o600)
-        except OSError:
-            pass
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, profiles_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return profiles_path
 
 
@@ -255,6 +268,8 @@ def resolve_env_api_key(
     value = environ.get(cleaned)
     if value is None or not value.strip():
         raise ValueError(f"environment variable {cleaned!r} is not set or empty")
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"environment variable {cleaned!r} must not contain CR or LF characters")
     return value
 
 

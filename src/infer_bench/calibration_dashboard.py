@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.schemas import (
     CalibrationReport,
     ParityReport,
@@ -210,10 +211,7 @@ footer {{ margin-top: 26px; color: var(--dim); font-size: 11px; text-align: cent
 
 
 def _redact_text(value: Any, api_key: str | None) -> str:
-    text = str(value)
-    if api_key:
-        text = text.replace(api_key, "***")
-    return text
+    return redact_text(str(value), api_key)
 
 
 def _esc(value: Any, api_key: str | None = None) -> str:
@@ -222,13 +220,7 @@ def _esc(value: Any, api_key: str | None = None) -> str:
 
 
 def _redact_document(document: str, api_key: str | None) -> str:
-    if not api_key:
-        return document
-    redacted = document.replace(api_key, "***")
-    escaped = html.escape(api_key, quote=True)
-    if escaped != api_key:
-        redacted = redacted.replace(escaped, "***")
-    return redacted
+    return redact_text(document, api_key)
 
 
 def _fmt_float(value: float | None, digits: int = 2) -> str:
@@ -651,7 +643,8 @@ def _step_abs_error_pct(
 
 
 def _provenance_rows(provenance: TraceProvenance, api_key: str | None) -> list[list[str]]:
-    server_args = json.dumps(provenance.server_args, sort_keys=True, default=str)
+    safe_args = redact_value(provenance.server_args, api_key)
+    server_args = redact_text(json.dumps(safe_args, sort_keys=True, default=str), api_key)
     return [
         ["Source", _esc(provenance.source, api_key)],
         ["Runtime", _esc(provenance.runtime, api_key)],

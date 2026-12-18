@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.runner import run_benchmark
 from infer_bench.scenario import load_scenario
 from infer_bench.schemas import BenchmarkReport, EngineInfo, MockConfig
@@ -67,7 +68,7 @@ def _is_executable_file(path: Path) -> bool:
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
-    return text.replace(secret, "***") if secret else text
+    return redact_text(text, secret)
 
 
 def _default_repo_root() -> Path:
@@ -295,11 +296,12 @@ def run_with_engine(
     if engine.name == "python":
         report = asyncio.run(run_benchmark(scenario, target_url, api_key=api_key))
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(
-            json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+        payload = redact_value(report.to_dict(), api_key)
+        output_text = redact_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", api_key
         )
-        return report
+        output_path.write_text(output_text, encoding="utf-8")
+        return BenchmarkReport.from_dict(payload) if api_key else report
 
     if engine.name in ("rust", "cpp"):
         cmd = build_run_command(
@@ -310,8 +312,26 @@ def run_with_engine(
             api_key=api_key,
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        total_requests = scenario.num_requests + scenario.warmup_requests
+        subprocess_timeout_s = min(
+            86_400.0,
+            max(60.0, total_requests * scenario.timeout_s + 30.0),
+        )
         try:
-            completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            completed = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=subprocess_timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise EngineExecutionError(
+                _redact_secret(
+                    f"engine '{engine.name}' timed out after {subprocess_timeout_s:.1f}s",
+                    api_key,
+                )
+            ) from exc
         except OSError as exc:
             raise EngineExecutionError(
                 f"failed to launch engine '{engine.name}': {_redact_secret(str(exc), api_key)}"
@@ -331,31 +351,50 @@ def run_with_engine(
         try:
             raw = output_path.read_text(encoding="utf-8")
         except OSError as exc:
-            raise EngineExecutionError(
-                f"cannot read report produced by engine '{engine.name}' at {output_path}: {exc}"
-            ) from exc
+            detail = (
+                f"cannot read report produced by engine '{engine.name}' "
+                f"at {output_path}: {exc}"
+            )
+            raise EngineExecutionError(_redact_secret(detail, api_key)) from exc
 
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise EngineExecutionError(
-                f"report produced by engine '{engine.name}' at {output_path} is not valid JSON: "
-                f"{exc}"
-            ) from exc
+            detail = (
+                f"report produced by engine '{engine.name}' "
+                f"at {output_path} is not valid JSON: {exc}"
+            )
+            raise EngineExecutionError(_redact_secret(detail, api_key)) from exc
 
         if not isinstance(data, dict):
             raise EngineExecutionError(
-                f"report produced by engine '{engine.name}' must be a JSON object, "
-                f"got {type(data).__name__}"
+                _redact_secret(
+                    f"report produced by engine '{engine.name}' must be a JSON object, "
+                    f"got {type(data).__name__}",
+                    api_key,
+                )
             )
 
         try:
-            return BenchmarkReport.from_dict(data)
+            validated = BenchmarkReport.from_dict(data)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise EngineExecutionError(
-                f"report produced by engine '{engine.name}' has a missing or invalid field: "
-                f"{exc!r}"
+                _redact_secret(
+                    f"report produced by engine '{engine.name}' has a missing or invalid field: "
+                    f"{exc!r}",
+                    api_key,
+                )
             ) from exc
+
+        if api_key:
+            redacted = redact_value(data, api_key)
+            if redacted != data:
+                output_text = redact_text(
+                    json.dumps(redacted, indent=2, ensure_ascii=False) + "\n", api_key
+                )
+                output_path.write_text(output_text, encoding="utf-8")
+                return BenchmarkReport.from_dict(redacted)
+        return validated
 
     raise ValueError(f"unsupported engine {engine.name!r}")
 

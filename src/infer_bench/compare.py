@@ -79,15 +79,27 @@ def _check_latency(
     failures: list[str],
 ) -> float:
     """Compare one P95 latency bucket, append a readable failure, and return its delta."""
+    if not math.isfinite(threshold_pct) or threshold_pct < 0.0:
+        failures.append(
+            f"{label}: invalid non-finite or negative threshold {threshold_pct!r} (fail-closed)"
+        )
+        return math.inf
+
     baseline_p95 = _p95(baseline_stats)
     candidate_p95 = _p95(candidate_stats)
     if baseline_p95 is None or candidate_p95 is None:
         failures.append(_missing_stats_failure(field_name, baseline_stats, candidate_stats))
         # Unknown relative change: treat as unbounded so callers never read it as "fine".
         return math.inf
+    if not math.isfinite(baseline_p95) or not math.isfinite(candidate_p95):
+        failures.append(
+            f"{label}: non-finite latency value (baseline={baseline_p95}, "
+            f"candidate={candidate_p95}); the gate fails closed"
+        )
+        return math.inf
 
     delta_pct = _pct_change(baseline_p95, candidate_p95)
-    if delta_pct > threshold_pct:
+    if math.isnan(delta_pct) or delta_pct > threshold_pct:
         failures.append(
             f"{label} regression: P95 {baseline_p95:.2f} ms -> {candidate_p95:.2f} ms "
             f"({_fmt_signed(delta_pct)}%, limit +{threshold_pct:.2f}%)"
@@ -96,6 +108,8 @@ def _check_latency(
 
 
 def _fmt_signed(value: float) -> str:
+    if math.isnan(value):
+        return "nan"
     if math.isinf(value):
         return "+inf" if value > 0 else "-inf"
     return f"{value:+.2f}"
@@ -143,21 +157,39 @@ def compare_reports(
 
     baseline_tps = float(baseline.output_tokens_per_sec)
     candidate_tps = float(candidate.output_tokens_per_sec)
-    # Direction flip: a *decrease* in throughput is the regression, so negate the change.
-    throughput_drop_pct = -_pct_change(baseline_tps, candidate_tps)
-    if throughput_drop_pct == 0.0:
-        # Normalise -0.0: it would otherwise render as "-0.00%" in reports and stdout.
-        throughput_drop_pct = 0.0
-    deltas[THROUGHPUT_KEY] = throughput_drop_pct
-    if throughput_drop_pct > rules.max_throughput_drop_pct:
+    if not math.isfinite(baseline_tps) or not math.isfinite(candidate_tps):
+        throughput_drop_pct = math.inf
+        deltas[THROUGHPUT_KEY] = throughput_drop_pct
         failures.append(
-            f"throughput drop: {baseline_tps:.2f} tok/s -> {candidate_tps:.2f} tok/s "
-            f"(-{throughput_drop_pct:.2f}%, limit -{rules.max_throughput_drop_pct:.2f}%)"
+            f"throughput drop: non-finite throughput value (baseline={baseline_tps}, "
+            f"candidate={candidate_tps}); the gate fails closed"
         )
+    else:
+        # Direction flip: a *decrease* in throughput is the regression, so negate the change.
+        throughput_drop_pct = -_pct_change(baseline_tps, candidate_tps)
+        if throughput_drop_pct == 0.0:
+            # Normalise -0.0: it would otherwise render as "-0.00%" in reports and stdout.
+            throughput_drop_pct = 0.0
+        deltas[THROUGHPUT_KEY] = throughput_drop_pct
+        if (
+            not math.isfinite(rules.max_throughput_drop_pct)
+            or rules.max_throughput_drop_pct < 0.0
+            or math.isnan(throughput_drop_pct)
+            or throughput_drop_pct > rules.max_throughput_drop_pct
+        ):
+            failures.append(
+                f"throughput drop: {baseline_tps:.2f} tok/s -> {candidate_tps:.2f} tok/s "
+                f"(-{throughput_drop_pct:.2f}%, limit -{rules.max_throughput_drop_pct:.2f}%)"
+            )
 
     candidate_error_rate = float(candidate.error_rate)
     deltas[ERROR_RATE_KEY] = candidate_error_rate
-    if candidate_error_rate > rules.max_error_rate:
+    if (
+        not math.isfinite(candidate_error_rate)
+        or not math.isfinite(rules.max_error_rate)
+        or rules.max_error_rate < 0.0
+        or candidate_error_rate > rules.max_error_rate
+    ):
         failures.append(
             f"error_rate regression: candidate {candidate_error_rate:.4f} > limit "
             f"{rules.max_error_rate:.4f} (baseline {float(baseline.error_rate):.4f})"

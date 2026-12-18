@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.metrics import compute_latency_stats
 from infer_bench.real_target import (
     LlamaServerConfig,
@@ -69,23 +70,11 @@ def parse_ladder_concurrencies(raw: str | Sequence[int]) -> list[int]:
 
 
 def _redact(text: str, secrets: Sequence[str]) -> str:
-    for secret in secrets:
-        if secret:
-            text = text.replace(secret, "***")
-    return text
+    return redact_text(text, secrets)
 
 
 def _redact_value(value: Any, secrets: Sequence[str]) -> Any:
-    if isinstance(value, str):
-        return _redact(value, secrets)
-    if isinstance(value, list):
-        return [_redact_value(item, secrets) for item in value]
-    if isinstance(value, dict):
-        return {
-            _redact(str(key), secrets): _redact_value(item, secrets)
-            for key, item in value.items()
-        }
-    return value
+    return redact_value(value, secrets)
 
 
 def _collect_secrets(api_key: str | None, llama_config: LlamaServerConfig | None) -> list[str]:
@@ -130,9 +119,8 @@ def write_ladder_manifest(
         raise ValueError(f"api_key must be a string or None, got {api_key!r}")
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2)
-    if api_key:
-        text = text.replace(api_key, "***")
+    payload = redact_value(manifest.to_dict(), api_key)
+    text = redact_text(json.dumps(payload, ensure_ascii=False, indent=2), api_key)
     path.write_text(text + "\n", encoding="utf-8")
     return path
 
@@ -164,6 +152,8 @@ def load_ladder_traces(manifest_path: str | Path) -> dict[int, BenchmarkTrace]:
     """Load every step BenchmarkTrace referenced by a LadderManifest keyed by concurrency."""
     path = Path(manifest_path)
     manifest = load_ladder_manifest(path)
+    if not manifest.steps:
+        raise ValueError(f"manifest {path} contains no ladder steps")
     base_dir = path.parent
     traces: dict[int, BenchmarkTrace] = {}
     for step in manifest.steps:
@@ -176,6 +166,11 @@ def load_ladder_traces(manifest_path: str | Path) -> dict[int, BenchmarkTrace]:
             raw_trace_path if raw_trace_path.is_absolute() else base_dir / raw_trace_path
         )
         traces[step.concurrency] = load_trace(resolved)
+    if sorted(traces.keys()) != sorted(manifest.concurrencies):
+        raise ValueError(
+            f"manifest {path} step concurrencies {sorted(traces.keys())} "
+            f"do not match declared concurrencies {sorted(manifest.concurrencies)}"
+        )
     return dict(sorted(traces.items()))
 
 
@@ -208,8 +203,11 @@ def _validate_common(
             isinstance(temperature, bool)
             or not isinstance(temperature, int | float)
             or not math.isfinite(float(temperature))
+            or float(temperature) < 0.0
         ):
-            raise ValueError(f"temperature must be a finite number or None, got {temperature!r}")
+            raise ValueError(
+                f"temperature must be a finite number >= 0 or None, got {temperature!r}"
+            )
     if ttft_mode not in _TTFT_MODES:
         raise ValueError(f"ttft_mode must be one of {sorted(_TTFT_MODES)}, got {ttft_mode!r}")
     if dataset_path is not None and not isinstance(dataset_path, str):

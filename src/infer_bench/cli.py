@@ -52,7 +52,11 @@ from infer_bench.compare import (
     TTFT_P95_KEY,
     compare_reports,
 )
-from infer_bench.dashboard import write_dashboard_html
+from infer_bench.dashboard import (
+    detect_prefix_ab_report,
+    write_dashboard_html,
+    write_prefix_ab_html,
+)
 from infer_bench.dataset import load_jsonl_dataset, sample_dataset
 from infer_bench.engines import (
     MOCK_ENGINE_CHOICES,
@@ -606,6 +610,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="TTFT trigger rule in real_target mode (default: first_non_empty)",
     )
     prefix_ab.add_argument(
+        "--html-out",
+        default=None,
+        help="optional output path to also render standalone HTML/SVG prefix-ab dashboard",
+    )
+    prefix_ab.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -734,14 +743,14 @@ def build_parser() -> argparse.ArgumentParser:
         "report",
         help=(
             "render an offline HTML/SVG dashboard from run, suite, sweep, "
-            "parity, or calibration JSON"
+            "prefix-ab, parity, or calibration JSON"
         ),
         description="Generate a zero-dependency standalone HTML5 + inline SVG report.",
     )
     report.add_argument(
         "--input",
         required=True,
-        help="path to run/suite/sweep/parity/calibration JSON report",
+        help="path to run/suite/sweep/prefix-ab/parity/calibration JSON report",
     )
     report.add_argument("--out", required=True, help="output path for standalone HTML report")
     report.add_argument(
@@ -760,14 +769,14 @@ def build_parser() -> argparse.ArgumentParser:
         "ci-gate",
         help=(
             "export JUnit XML and GitHub Actions summary from compare, suite, "
-            "sweep, or parity JSON"
+            "sweep, parity, or calibration JSON"
         ),
         description="Evaluate a report JSON artifact and export CI gate outputs.",
     )
     ci_gate.add_argument(
         "--input",
         required=True,
-        help="path to compare/suite/sweep/parity JSON report",
+        help="path to compare/suite/sweep/parity/calibration JSON report",
     )
     ci_gate.add_argument("--junit-out", default=None, help="optional output path for JUnit XML")
     ci_gate.add_argument(
@@ -1758,6 +1767,13 @@ def _cmd_prefix_ab(args: argparse.Namespace) -> int:
                 dataset_path=str(args.dataset) if args.dataset is not None else None,
             )
         )
+        html_written: Path | None = None
+        if args.html_out is not None:
+            html_written = write_prefix_ab_html(
+                Path(args.out_dir) / "prefix_cache_ab.json",
+                args.html_out,
+                api_key=effective_api_key,
+            )
     except KeyboardInterrupt:
         return _fail("prefix cache A/B interrupted before comparison was written")
     except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
@@ -1800,6 +1816,8 @@ def _cmd_prefix_ab(args: argparse.Namespace) -> int:
         f"warm trace written to: {out_dir / 'warm_trace.json'}",
         f"prefix cache ab written to: {out_dir / 'prefix_cache_ab.json'}",
     ]
+    if html_written is not None:
+        summary_lines.append(f"prefix cache ab dashboard written to: {html_written}")
     sys.stdout.write(_redact_api_key("\n".join(summary_lines) + "\n", effective_api_key))
     return EXIT_OK
 
@@ -2059,6 +2077,15 @@ def _cmd_report(args: argparse.Namespace) -> int:
             if args.trace is not None:
                 raise ValueError("--trace is only supported when --input is a parity report")
             written = write_calibration_html(
+                args.input,
+                args.out,
+                title=args.title,
+                api_key=args.api_key,
+            )
+        elif isinstance(raw_payload, dict) and detect_prefix_ab_report(raw_payload):
+            if args.trace is not None:
+                raise ValueError("--trace is only supported when --input is a parity report")
+            written = write_prefix_ab_html(
                 args.input,
                 args.out,
                 title=args.title,

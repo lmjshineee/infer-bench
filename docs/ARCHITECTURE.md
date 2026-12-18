@@ -127,11 +127,11 @@ flowchart LR
 | `sim_bridge.py` | `llm_server` 无头回放桥：将实测 `BenchmarkTrace`（fail-closed 校验正整数 token 数）映射为 `RequestSpec` 驱动模拟回放，支持 `cost_overrides` 覆写并保持 `simulated=true` 与 `+override` 诚实标注，计算单次与并发阶梯 Real vs Sim `ParityReport` 并写出 `parity.json` / `parity.md` |
 | `ladder_runner.py` | V8A 一键并发阶梯采集与前缀缓存 A/B 对照：`parse_ladder_concurrencies`、`LadderManifest` 读写与 `load_ladder_traces`、`run_concurrency_ladder`（已接入 `infer-bench ladder` / `parity-ladder`）、`run_prefix_cache_ab`（已接入 `infer-bench prefix-ab`），全程脱敏 `api_key` |
 | `calibrator.py` | V8B 留出隔离 Cost Model 校准器：`split_fit_holdout_concurrencies`、`score_parity_report`、`calibrate_cost_model`（阶段 2 只评估 Fit 集、阶段 3 冻结后才评估 Holdout）、`render_ts_cost_profile_snippet`、`render_calibration_markdown`、`write_calibration_artifacts` |
-| `dashboard.py` | 自动识别 `run`/`suite`/`sweep` JSON，生成零外部网络依赖的单文件 HTML5 + 内联 SVG 战报，对全部外部文本执行 XSS HTML 转义与密钥脱敏 |
+| `dashboard.py` | 自动识别 `run`/`suite`/`sweep` JSON 并支持 `prefix_cache_ab.json`（`detect_prefix_ab_report`/`write_prefix_ab_html`），生成零外部网络依赖的单文件 HTML5 + 内联 SVG 战报，对全部外部文本执行 XSS HTML 转义与密钥脱敏 |
 | `parity_dashboard.py` | 渲染 Real vs Sim（`single` / `ladder`）零外链单文件 HTML5 + 内联 SVG 战报，强制区分 `MEASURED` 与 `SIMULATED` 徽章并可选叠加 `BenchmarkTrace` 思维链与缓存命中统计 |
 | `calibration_dashboard.py` | V8C 校准前后离线 HTML/SVG 战报：`detect_calibration_report`、`load_calibration_report`、`render_calibration_html`、`write_calibration_html`，展示 `MEASURED`/`SIMULATED`/`Before`/`After`/`Fit`/`Holdout` 三曲线与误差收敛图，全程 XSS 转义与密钥脱敏 |
 | `dataset.py` | 真实负载 JSONL 解析（OpenAI Chat / ShareGPT / 纯 prompt）、长度分桶确定性采样与思维链（`reasoning_content` / `content`）拆分工具库（已通过 `run --dataset` 接入 CLI） |
-| `ci_gate.py` | 自动识别 `compare`/`suite`/`sweep`/`parity` JSON，生成严格可解析的 JUnit XML（剔除非法 XML 1.0 控制字符）与 GitHub Actions Markdown 摘要，全量脱敏 `api_key` |
+| `ci_gate.py` | 自动识别 `compare`/`suite`/`sweep`/`parity`/`calibration` JSON，生成严格可解析的 JUnit XML（剔除非法 XML 1.0 控制字符）与 GitHub Actions Markdown 摘要，全量脱敏 `api_key` |
 | `__init__.py` | 包元信息（`__version__`） |
 
 ### 原生引擎、场景、脚本与测试
@@ -143,7 +143,7 @@ flowchart LR
 | `scenarios/` | 内置 YAML 与负载集：`smoke_mock.yaml`（轻量冒烟）、`v1_high_conc.yaml` / `v1_sustained.yaml`（高并发竞技场）、`v3_real_target.yaml`（真实服务特性模板）、`v4_suite_smoke.yaml`（矩阵套件模板）、`v7_llama_qwen05b.yaml`（本机 `llama-server` 场景模板）及 `prompts_sample.jsonl` |
 | `scripts/` | 独立评测与红队脚本：`v1_arena.py`（高并发多轮中位数与峰值 RSS 竞技场）、`v3_chaos_arena.py`（跨引擎混沌对抗靶机与不变量校验）、`v6_e2e_redteam.py`（端到端安全/契约红队审计）、`v7_sim_parity_audit.py`（Real-vs-Sim 契约与脱敏不变量审计）、`v8_calibration_audit.py`（Cost Model 校准留出隔离与脱敏审计） |
 | `tests/acceptance/` | 锁定验收测试（`test_v0_acceptance.py` 至 `test_v8_acceptance.py`，共 8 套），由 Architect 维护，约束各版本公共契约 |
-| `tests/unit/` | 单元与 CLI 行为测试（26 个测试文件），覆盖各模块边界条件、畸形输入、安全脱敏、三引擎加固与异常路径 |
+| `tests/unit/` | 单元与 CLI 行为测试（27 个测试文件），覆盖各模块边界条件、畸形输入、安全脱敏、三引擎加固与异常路径 |
 | `.github/workflows/ci.yml` | GitHub Actions CI 工作流（Node 24 原生 Actions）：串行验证 Rust release 构建与测试、C++20 `clang++` 构建与测试、`ruff`、全量 `pytest` 及 4 套交叉引擎/红队审计脚本 |
 | `.github/workflows/release.yml` | 多平台 Release 工作流（`v*` tag 触发）：构建并冒烟验证 Python wheel/sdist 与 `linux-x86_64` / `macos-arm64` 原生引擎归档，自动生成 `SHA256SUMS.txt` 并发布 GitHub Release |
 
@@ -233,3 +233,4 @@ split = extract_reasoning_split(chunks)
 | `v8` | 真机-模拟闭环校准与一键阶梯对账：`ladder_runner.py`（阶梯采集与 Prefix Cache A/B）、`calibrator.py`（留出隔离 Cost Model 拟合）与 `v8_calibration_audit.py`、`calibration_dashboard.py`（Before/After 离线战报）、`ladder` / `parity-ladder` / `calibrate` / `report` 路由 | `v8_ladder`, `v8_calibrator`, `v8_dashboard` |
 | `hardening`（`v0.1.0`） | Phase 1–3 安全、三引擎与 CLI/CI 加固：结构化/HTML 脱敏、`0600` 原子写、有限数 fail-closed 门禁、三引擎统一 `SplitMix64` PRNG 与 4 MiB SSE 行缓冲上限、`compare --json-out`、`--version`、GitHub Actions CI | `tests/unit/test_phase1_hardening.py`、`test_phase2_hardening.py`、`test_phase3_hardening.py` |
 | `v0.2.0` | 暴露 `prefix-ab` CLI 子命令、新增 `linux-x86_64` / `macos-arm64` 多平台原生引擎 Release 流水线、升级 CI Actions 至 Node 24 原生版本 | `tests/unit/test_v8_cli.py`、`.github/workflows/release.yml` |
+| `v0.3.0` | 补齐下游闭环：`report` 与 `prefix-ab --html-out` 支持 `prefix_cache_ab.json` 离线 HTML/SVG 战报，`ci-gate` 支持 `calibration.json` JUnit XML 与 GitHub Summary 导出 | `tests/unit/test_v9_downstream_closure.py` |

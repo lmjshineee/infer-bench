@@ -12,6 +12,7 @@ from typing import Any
 
 from infer_bench._redaction import redact_text
 from infer_bench.schemas import (
+    CalibrationReport,
     CiGateSummary,
     ParityReport,
     SuiteCaseResult,
@@ -22,6 +23,9 @@ from infer_bench.schemas import (
 _XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>'
 _COMPARE_FIELDS_METRICS = frozenset({"passed", "failures", "metrics"})
 _COMPARE_FIELDS_DELTAS = frozenset({"passed", "failures", "deltas"})
+_CALIBRATION_MARKERS = frozenset(
+    {"base_profile", "calibrated_profile_id", "before_parity", "after_parity"}
+)
 _PARITY_MARKERS = frozenset({"measured_source", "simulated_source", "cost_model_version"})
 _SUITE_MARKERS = frozenset({"results", "engines", "rounds"})
 _SWEEP_MARKERS = frozenset({"steps", "concurrencies", "rules"})
@@ -126,9 +130,18 @@ def _compare_metrics_dict(payload: dict[str, Any]) -> Any:
 
 
 def _detect_kind(payload: dict[str, Any]) -> str:
+    has_calibration = any(key in payload for key in _CALIBRATION_MARKERS)
     has_parity = any(key in payload for key in _PARITY_MARKERS)
     has_suite = any(key in payload for key in _SUITE_MARKERS)
     has_sweep = any(key in payload for key in _SWEEP_MARKERS)
+    if has_calibration:
+        if has_suite:
+            raise ValueError("payload matches both calibration and suite report structures")
+        if "concurrencies" in payload:
+            raise ValueError("payload matches both calibration and sweep report structures")
+        if "cost_model_version" in payload:
+            raise ValueError("payload matches both calibration and parity report structures")
+        return "calibration"
     if has_parity and has_suite:
         raise ValueError("payload matches both parity and suite report structures")
     if has_parity and "concurrencies" in payload:
@@ -146,16 +159,63 @@ def _detect_kind(payload: dict[str, Any]) -> str:
     raise ValueError("unrecognized CI gate payload structure")
 
 
+def _validate_calibration_scores(cal: CalibrationReport) -> None:
+    for label, score in (("before_score", cal.before_score), ("after_score", cal.after_score)):
+        if not math.isfinite(score.fit_mape_pct) or not math.isfinite(score.max_abs_err_pct):
+            raise ValueError(f"invalid calibration payload: {label} contains non-finite values")
+        if score.holdout_mape_pct is not None and not math.isfinite(score.holdout_mape_pct):
+            raise ValueError(
+                f"invalid calibration payload: {label}.holdout_mape_pct must be finite"
+            )
+
+
 def evaluate_ci_gate(
     payload: dict[str, Any],
     *,
     api_key: str | None = None,
 ) -> CiGateSummary:
-    """Evaluate a compare, suite, sweep, or parity JSON payload into a redacted CiGateSummary."""
+    """Evaluate a compare, suite, sweep, parity, or calibration JSON payload into CiGateSummary."""
     if not isinstance(payload, dict):
         raise ValueError(f"payload must be a JSON object, got {type(payload).__name__}")
 
     kind = _detect_kind(payload)
+    if kind == "calibration":
+        try:
+            cal = CalibrationReport.from_dict(payload)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid calibration payload: {exc}") from exc
+        if (
+            not cal.measured_source.strip()
+            or not cal.simulated_source.strip()
+            or not cal.base_profile.strip()
+            or not cal.calibrated_profile_id.strip()
+        ):
+            raise ValueError(
+                "invalid calibration payload: measured_source, simulated_source, "
+                "base_profile, and calibrated_profile_id must be non-empty"
+            )
+        _validate_calibration_scores(cal)
+        raw_failures = list(cal.failures)
+        if not raw_failures and not cal.passed:
+            raw_failures = list(cal.after_parity.failures)
+        cal_failures = [_clean_text(item, api_key) for item in raw_failures]
+        if not cal.passed and not cal_failures:
+            cal_failures = [_clean_text("calibration gate failed", api_key)]
+        failed_checks = 0 if cal.passed else len(cal_failures)
+        after_parity = cal.after_parity
+        if after_parity.kind == "single":
+            base_checks = len(after_parity.deltas)
+        else:
+            base_checks = sum(max(len(step.deltas), 1) for step in after_parity.steps)
+        return CiGateSummary(
+            kind="calibration",
+            title=_clean_text(cal.title or cal.calibrated_profile_id or "Calibration", api_key),
+            passed=cal.passed,
+            total_checks=max(base_checks, failed_checks, 1),
+            failed_checks=failed_checks,
+            failures=cal_failures,
+        )
+
     if kind == "parity":
         try:
             parity_report = ParityReport.from_dict(payload)
@@ -465,6 +525,53 @@ def _parity_cases(
     return cases
 
 
+def _calibration_cases(
+    summary: CiGateSummary,
+    payload: dict[str, Any],
+    api_key: str | None,
+) -> list[_JUnitCase]:
+    after_parity = payload.get("after_parity") if isinstance(payload, dict) else None
+    if not isinstance(after_parity, dict):
+        return []
+    merged_failures = list(summary.failures) if not summary.passed else []
+    parity_payload = dict(after_parity)
+    if not merged_failures and not summary.passed:
+        raw_after_failures = after_parity.get("failures")
+        if isinstance(raw_after_failures, list):
+            merged_failures = [_clean_text(item, api_key) for item in raw_after_failures]
+    parity_payload["failures"] = merged_failures
+    cases = _parity_cases(summary, parity_payload, api_key)
+
+    fit_set = set(
+        payload.get("fit_concurrencies")
+        if isinstance(payload.get("fit_concurrencies"), list)
+        else []
+    )
+    holdout_set = set(
+        payload.get("holdout_concurrencies")
+        if isinstance(payload.get("holdout_concurrencies"), list)
+        else []
+    )
+    if after_parity.get("kind") == "ladder" and (fit_set or holdout_set):
+        annotated: list[_JUnitCase] = []
+        for case in cases:
+            name = case.name
+            if name.startswith("concurrency "):
+                head = name.split(" ", 1)[1].split(" /", 1)[0].strip()
+                if head.isdigit():
+                    conc = int(head)
+                    role = (
+                        "holdout"
+                        if conc in holdout_set
+                        else ("fit" if conc in fit_set else "")
+                    )
+                    if role:
+                        name = f"{name} [{role}]"
+            annotated.append(_JUnitCase(name=_clean_text(name, api_key), failures=case.failures))
+        return annotated
+    return cases
+
+
 def render_junit_xml(
     summary: CiGateSummary,
     payload: dict[str, Any],
@@ -478,6 +585,9 @@ def render_junit_xml(
     elif summary.kind == "sweep":
         records = _sweep_cases(payload, api_key)
         prefix = "sweep check"
+    elif summary.kind == "calibration":
+        records = _calibration_cases(summary, payload, api_key)
+        prefix = "calibration check"
     elif summary.kind == "parity":
         records = _parity_cases(summary, payload, api_key)
         prefix = "parity check"
@@ -762,6 +872,111 @@ def _append_parity_markdown(
         lines.append("| " + " | ".join(row) + " |")
 
 
+def _append_calibration_markdown(
+    lines: list[str],
+    payload: dict[str, Any],
+    api_key: str | None,
+) -> None:
+    if not isinstance(payload, dict):
+        return
+    measured_source = str(payload.get("measured_source", "-"))
+    simulated_source = str(payload.get("simulated_source", "-"))
+    base_profile = str(payload.get("base_profile", "-"))
+    calibrated_id = str(payload.get("calibrated_profile_id", "-"))
+    fit_concurrencies = payload.get("fit_concurrencies")
+    holdout_concurrencies = payload.get("holdout_concurrencies")
+    fit_text = (
+        ",".join(str(item) for item in fit_concurrencies)
+        if isinstance(fit_concurrencies, list) and fit_concurrencies
+        else "-"
+    )
+    holdout_text = (
+        ",".join(str(item) for item in holdout_concurrencies)
+        if isinstance(holdout_concurrencies, list) and holdout_concurrencies
+        else "none"
+    )
+    lines.extend(
+        [
+            "",
+            f"- Labels: MEASURED ({_md_inline(measured_source, api_key)}) "
+            f"vs SIMULATED ({_md_inline(simulated_source, api_key)})",
+            f"- Profiles: {_md_inline(base_profile, api_key)} -> "
+            f"{_md_inline(calibrated_id, api_key)}",
+            f"- Fit concurrencies: {_md_inline(fit_text, api_key)}",
+            f"- Holdout concurrencies: {_md_inline(holdout_text, api_key)}",
+            f"- Evaluations: {_md_inline(_format_scalar(payload.get('evaluations')), api_key)}",
+        ]
+    )
+
+    before_score = payload.get("before_score")
+    after_score = payload.get("after_score")
+    before_dict = before_score if isinstance(before_score, dict) else {}
+    after_dict = after_score if isinstance(after_score, dict) else {}
+    lines.extend(
+        [
+            "",
+            "## Score Convergence",
+            "",
+            "| Metric | Before (%) | After (%) | Delta (%) |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+    )
+    for key in ("fit_mape_pct", "holdout_mape_pct", "max_abs_err_pct"):
+        b_val = before_dict.get(key)
+        a_val = after_dict.get(key)
+        delta_val: float | None = None
+        if (
+            not isinstance(b_val, bool)
+            and not isinstance(a_val, bool)
+            and isinstance(b_val, int | float)
+            and isinstance(a_val, int | float)
+            and math.isfinite(float(b_val))
+            and math.isfinite(float(a_val))
+        ):
+            delta_val = float(a_val) - float(b_val)
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _md_cell(key, api_key),
+                    _md_cell(_format_optional(b_val), api_key),
+                    _md_cell(_format_optional(a_val), api_key),
+                    _md_cell(f"{delta_val:+.2f}" if delta_val is not None else "-", api_key),
+                ]
+            )
+            + " |"
+        )
+
+    changes = payload.get("param_changes")
+    lines.extend(
+        [
+            "",
+            "## Parameter Changes",
+            "",
+            "| Parameter | Before | After | Rel Change (%) |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+    )
+    if not isinstance(changes, list) or not changes:
+        lines.append("| - | - | - | - |")
+        return
+    for item in changes:
+        if not isinstance(item, dict):
+            continue
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _md_cell(item.get("name", "-"), api_key),
+                    _md_cell(_format_optional(item.get("before"), digits=4), api_key),
+                    _md_cell(_format_optional(item.get("after"), digits=4), api_key),
+                    _md_cell(_format_optional(item.get("rel_change_pct"), digits=2), api_key),
+                ]
+            )
+            + " |"
+        )
+
+
 def render_github_summary(
     summary: CiGateSummary,
     payload: dict[str, Any],
@@ -782,6 +997,8 @@ def render_github_summary(
         _append_suite_markdown(lines, payload, api_key)
     elif summary.kind == "sweep":
         _append_sweep_markdown(lines, payload, api_key)
+    elif summary.kind == "calibration":
+        _append_calibration_markdown(lines, payload, api_key)
     elif summary.kind == "parity":
         _append_parity_markdown(lines, payload, api_key)
     else:

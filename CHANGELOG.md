@@ -2,6 +2,13 @@
 
 All notable changes to `infer-bench` are documented in this file.
 
+## [0.3.0] - 2026-12-18
+
+### Added
+
+- **Offline HTML/SVG dashboard for `prefix_cache_ab.json`**: Added `detect_prefix_ab_report`, `load_prefix_ab_report`, `render_prefix_ab_html`, and `write_prefix_ab_html` in `dashboard.py`, wired `infer-bench report` to auto-route `prefix_cache_ab.json` (fail-closed if `--trace` is passed), and added `--html-out` to `infer-bench prefix-ab`.
+- **Calibration CI gate support**: Added `CalibrationReport` (`calibration.json`) support in `ci_gate.py` and `infer-bench ci-gate`, exporting JUnit XML (`[fit]` / `[holdout]` step testcases) and GitHub Actions Markdown summaries (`Score Convergence` and `Parameter Changes` tables) with finite-score fail-closed checks and full secret redaction.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

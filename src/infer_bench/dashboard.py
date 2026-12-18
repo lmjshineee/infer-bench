@@ -8,10 +8,11 @@ import math
 from pathlib import Path
 from typing import Any, Literal
 
-from infer_bench._redaction import redact_text
+from infer_bench._redaction import redact_text, redact_value
 from infer_bench.schemas import (
     BenchmarkReport,
     LatencyStats,
+    PrefixCacheComparison,
     SuiteReport,
     SweepReport,
 )
@@ -22,6 +23,21 @@ AnyReport = BenchmarkReport | SuiteReport | SweepReport
 _SWEEP_KEYS = frozenset({"steps", "concurrencies", "rules"})
 _SUITE_KEYS = frozenset({"results", "engines", "rounds"})
 _RUN_KEYS = frozenset({"total_requests", "output_tokens_per_sec"})
+_PREFIX_AB_REQUIRED = frozenset(
+    {
+        "schema_version",
+        "scenario",
+        "target_url",
+        "provenance",
+        "cold_ttft_p50_ms",
+        "warm_ttft_p50_ms",
+        "ttft_p50_speedup",
+        "warm_cache_hit_rate",
+    }
+)
+_PREFIX_AB_CONFLICT = frozenset(
+    {"total_requests", "results", "steps", "before_parity", "cost_model_version"}
+)
 
 _REPORT_CLASSES: dict[ReportKind, Any] = {
     "run": BenchmarkReport,
@@ -925,29 +941,14 @@ def load_report_artifact(path: str | Path) -> tuple[ReportKind, AnyReport]:
     return kind, report_cls.from_dict(payload)
 
 
-def render_dashboard_html(
-    report: AnyReport,
+def _render_document(
     *,
-    title: str | None = None,
-    api_key: str | None = None,
+    kind: str,
+    display_title: str,
+    meta: str,
+    body: str,
+    api_key: str | None,
 ) -> str:
-    """Render a self-contained offline HTML5 + inline SVG report document."""
-    if isinstance(report, SweepReport):
-        kind = "sweep"
-        default_title = f"infer-bench sweep · {report.scenario}"
-        meta, body = _render_sweep(report)
-    elif isinstance(report, SuiteReport):
-        kind = "suite"
-        default_title = f"infer-bench suite · {report.name}"
-        meta, body = _render_suite(report)
-    elif isinstance(report, BenchmarkReport):
-        kind = "run"
-        default_title = f"infer-bench run · {report.scenario}"
-        meta, body = _render_run(report)
-    else:
-        raise TypeError(f"unsupported report type: {type(report).__name__}")
-
-    display_title = title if title else default_title
     document = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -976,6 +977,38 @@ def render_dashboard_html(
     return _redact(document, api_key)
 
 
+def render_dashboard_html(
+    report: AnyReport,
+    *,
+    title: str | None = None,
+    api_key: str | None = None,
+) -> str:
+    """Render a self-contained offline HTML5 + inline SVG report document."""
+    if isinstance(report, SweepReport):
+        kind = "sweep"
+        default_title = f"infer-bench sweep · {report.scenario}"
+        meta, body = _render_sweep(report)
+    elif isinstance(report, SuiteReport):
+        kind = "suite"
+        default_title = f"infer-bench suite · {report.name}"
+        meta, body = _render_suite(report)
+    elif isinstance(report, BenchmarkReport):
+        kind = "run"
+        default_title = f"infer-bench run · {report.scenario}"
+        meta, body = _render_run(report)
+    else:
+        raise TypeError(f"unsupported report type: {type(report).__name__}")
+
+    display_title = title if title else default_title
+    return _render_document(
+        kind=kind,
+        display_title=display_title,
+        meta=meta,
+        body=body,
+        api_key=api_key,
+    )
+
+
 def write_dashboard_html(
     input_path: str | Path,
     out_path: str | Path,
@@ -986,6 +1019,201 @@ def write_dashboard_html(
     """Load a report JSON artifact and write its standalone HTML dashboard."""
     _kind, report = load_report_artifact(input_path)
     document = render_dashboard_html(report, title=title, api_key=api_key)
+    destination = Path(out_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(document, encoding="utf-8")
+    return destination
+
+
+def detect_prefix_ab_report(payload: Any) -> bool:
+    """Return True when a decoded JSON object matches PrefixCacheComparison."""
+    if not isinstance(payload, dict):
+        return False
+    keys = set(payload.keys())
+    return _PREFIX_AB_REQUIRED <= keys and not (_PREFIX_AB_CONFLICT & keys)
+
+
+def load_prefix_ab_report(path: str | Path) -> PrefixCacheComparison:
+    """Load and validate a PrefixCacheComparison JSON artifact from disk."""
+    raw_text = Path(path).read_text(encoding="utf-8")
+    payload = json.loads(raw_text)
+    if not detect_prefix_ab_report(payload):
+        raise ValueError(
+            "unrecognized prefix-ab structure: expected a PrefixCacheComparison payload"
+        )
+    return PrefixCacheComparison.from_dict(payload)
+
+
+def render_prefix_ab_html(
+    comparison: PrefixCacheComparison,
+    *,
+    title: str | None = None,
+    api_key: str | None = None,
+) -> str:
+    """Render an offline HTML5 + inline SVG dashboard for a PrefixCacheComparison."""
+    if not isinstance(comparison, PrefixCacheComparison):
+        raise TypeError(f"unsupported prefix-ab report type: {type(comparison).__name__}")
+    redacted = PrefixCacheComparison.from_dict(redact_value(comparison.to_dict(), api_key))
+    prov = redacted.provenance
+    source_label = prov.source.upper() if prov.source else "MEASURED"
+    meta = "".join(
+        [
+            f"<span><strong>Scenario</strong>{_esc(redacted.scenario)}</span>",
+            f"<span><strong>Target</strong>{_esc(redacted.target_url)}</span>",
+            f"<span><strong>Model</strong>{_esc(prov.model or '-')}</span>",
+            f"<span><strong>Runtime</strong>{_esc(prov.runtime or '-')}</span>",
+            f"<span><strong>TTFT mode</strong>{_esc(prov.ttft_mode or '-')}</span>",
+            (
+                '<span><strong>Source</strong><span class="badge pass">'
+                f"{_esc(source_label)}</span></span>"
+            ),
+        ]
+    )
+
+    speedup = redacted.ttft_p50_speedup
+    reduction = redacted.ttft_p50_reduction_pct
+    if speedup is not None and math.isfinite(speedup):
+        speedup_str = f"{speedup:.2f}x"
+        speedup_tone = "good" if speedup > 1.0 else "warn"
+    else:
+        speedup_str = "-"
+        speedup_tone = "warn"
+    reduction_hint = (
+        f"{reduction:+.1f}% TTFT P50 change"
+        if reduction is not None and math.isfinite(reduction)
+        else "Cold or warm TTFT P50 unavailable"
+    )
+    hit_rate_hint = (
+        f"{redacted.warm_cached_tokens_total} / {redacted.warm_prompt_tokens_total} prompt tokens"
+    )
+    kpis = _kpi_grid(
+        [
+            _kpi_card(
+                "Cold TTFT P50",
+                f"{_fmt_float(redacted.cold_ttft_p50_ms)} ms",
+                hint="cache_prompt=false",
+            ),
+            _kpi_card(
+                "Warm TTFT P50",
+                f"{_fmt_float(redacted.warm_ttft_p50_ms)} ms",
+                hint="cache_prompt=true",
+            ),
+            _kpi_card(
+                "TTFT P50 Speedup",
+                _esc(speedup_str),
+                hint=_esc(reduction_hint),
+                tone=speedup_tone,
+            ),
+            _kpi_card(
+                "Warm Cache Hit Rate",
+                _esc(_fmt_percent(redacted.warm_cache_hit_rate)),
+                hint=_esc(hit_rate_hint),
+                tone="good" if redacted.warm_cache_hit_rate > 0.0 else "",
+            ),
+        ]
+    )
+
+    cold_group = "Cold (cache_prompt=false)"
+    warm_group = "Warm (cache_prompt=true)"
+    ttft_chart = _bar_chart_svg(
+        chart_title="Cold vs Warm TTFT (ms)",
+        categories=["TTFT P50", "TTFT P95"],
+        groups=[cold_group, warm_group],
+        values={
+            ("TTFT P50", cold_group): redacted.cold_ttft_p50_ms,
+            ("TTFT P50", warm_group): redacted.warm_ttft_p50_ms,
+            ("TTFT P95", cold_group): redacted.cold_ttft_p95_ms,
+            ("TTFT P95", warm_group): redacted.warm_ttft_p95_ms,
+        },
+    )
+    uncached_tokens = max(
+        redacted.warm_prompt_tokens_total - redacted.warm_cached_tokens_total,
+        0,
+    )
+    token_group = "Warm tokens"
+    token_chart = _bar_chart_svg(
+        chart_title="Warm Prompt Cache Tokens",
+        categories=["Cached", "Uncached", "Total"],
+        groups=[token_group],
+        values={
+            ("Cached", token_group): float(redacted.warm_cached_tokens_total),
+            ("Uncached", token_group): float(uncached_tokens),
+            ("Total", token_group): float(redacted.warm_prompt_tokens_total),
+        },
+    )
+    charts = f'<div class="charts">{ttft_chart}{token_chart}</div>'
+
+    p95_delta = (
+        f"{redacted.warm_ttft_p95_ms - redacted.cold_ttft_p95_ms:+.2f} ms"
+        if redacted.cold_ttft_p95_ms is not None
+        and redacted.warm_ttft_p95_ms is not None
+        and math.isfinite(redacted.cold_ttft_p95_ms)
+        and math.isfinite(redacted.warm_ttft_p95_ms)
+        else "-"
+    )
+    rows = [
+        [
+            "TTFT P50 (ms)",
+            _esc(_fmt_float(redacted.cold_ttft_p50_ms)),
+            _esc(_fmt_float(redacted.warm_ttft_p50_ms)),
+            _esc(f"{speedup_str} ({reduction_hint})"),
+        ],
+        [
+            "TTFT P95 (ms)",
+            _esc(_fmt_float(redacted.cold_ttft_p95_ms)),
+            _esc(_fmt_float(redacted.warm_ttft_p95_ms)),
+            _esc(p95_delta),
+        ],
+        [
+            "Warm Prompt Tokens",
+            "-",
+            _esc(
+                f"{redacted.warm_cached_tokens_total} cached / "
+                f"{redacted.warm_prompt_tokens_total} total"
+            ),
+            _esc(f"hit rate {_fmt_percent(redacted.warm_cache_hit_rate)}"),
+        ],
+        [
+            "Trace Artifacts",
+            _esc(redacted.cold_trace_path or "-"),
+            _esc(redacted.warm_trace_path or "-"),
+            _esc(f"schema v{redacted.schema_version}"),
+        ],
+    ]
+    detail_table = _table(
+        ["Metric", "Cold (cache_prompt=false)", "Warm (cache_prompt=true)", "Delta / Detail"],
+        rows,
+        numeric_columns={1, 2},
+    )
+    body = "".join(
+        [
+            _section("Prefix cache A/B summary", kpis),
+            _section("TTFT & cache token breakdown", charts),
+            _section("Paired run details", detail_table),
+        ]
+    )
+    display_title = (
+        _redact(title, api_key) if title else f"infer-bench prefix-ab · {redacted.scenario}"
+    )
+    return _render_document(
+        kind="prefix-ab",
+        display_title=display_title,
+        meta=meta,
+        body=body,
+        api_key=api_key,
+    )
+
+
+def write_prefix_ab_html(
+    input_path: str | Path,
+    out_path: str | Path,
+    *,
+    title: str | None = None,
+    api_key: str | None = None,
+) -> Path:
+    """Load a PrefixCacheComparison JSON artifact and write its standalone HTML dashboard."""
+    comparison = load_prefix_ab_report(input_path)
+    document = render_prefix_ab_html(comparison, title=title, api_key=api_key)
     destination = Path(out_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(document, encoding="utf-8")

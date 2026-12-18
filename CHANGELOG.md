@@ -2,6 +2,17 @@
 
 All notable changes to `infer-bench` are documented in this file.
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- **`prefix-ab` CLI subcommand**: Exposed `run_prefix_cache_ab` as `infer-bench prefix-ab` (supporting `--profile`, `--dataset`, `--dataset-bucket`, `--shared-prefix`, `--temperature`, `--ttft-mode`, and `--json`) to run paired cold (`cache_prompt=false`) vs. warm (`cache_prompt=true`) benchmarks and write `cold_trace.json`, `warm_trace.json`, and `prefix_cache_ab.json` with full secret redaction.
+- **Multi-platform native Release workflow** (`.github/workflows/release.yml`): Added tag-triggered (`v*`) builds and smoke tests for Python wheel/sdist, Linux `x86_64` and macOS `arm64` native binaries (`infer-bench-rs`, `infer-bench-cpp`), and automatic GitHub Release publishing with `SHA256SUMS.txt`.
+
+### Changed
+
+- **Node.js 24 native GitHub Actions**: Upgraded CI workflow (`.github/workflows/ci.yml`) from `actions/checkout@v4` and `astral-sh/setup-uv@v5` to `actions/checkout@v7` and `astral-sh/setup-uv@v10.4.2`, eliminating Node.js 20 deprecation warnings.
+
 ## [0.1.0] - 2026-12-18
 
 Initial release of `infer-bench`, a lightweight OpenAI-compatible (`POST /v1/chat/completions`, `stream=true`) streaming load-testing, SLO regression gating, capacity sweep, and Real-vs-Sim calibration CLI.

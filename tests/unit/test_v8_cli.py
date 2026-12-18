@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 from infer_bench import calibrator as calibrator_mod
 from infer_bench import cli
+from infer_bench.mock_server import MockSSEServer
 from infer_bench.real_target import write_trace
 from infer_bench.schemas import (
     BenchmarkReport,
@@ -21,9 +23,11 @@ from infer_bench.schemas import (
     LadderManifest,
     LadderStepEntry,
     LatencyStats,
+    MockConfig,
     ParityMetricDelta,
     ParityReport,
     ParityRules,
+    PrefixCacheComparison,
     RequestTraceRecord,
     SimSummarySnapshot,
     TraceProvenance,
@@ -390,3 +394,128 @@ def test_cli_report_routes_parity_and_calibration_deterministically() -> None:
     ).to_dict()
     assert cal_payload["calibrated_profile_id"] == "calibrated-v8"
     assert DatasetSample(sample_id="s", prompt="p", char_len=1, bucket="short").prompt == "p"
+
+
+async def test_cli_prefix_ab_end_to_end_and_redaction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as help_exc:
+        cli.build_parser().parse_args(["--help"])
+    assert help_exc.value.code == 0
+    assert "prefix-ab" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as sub_help_exc:
+        cli.build_parser().parse_args(["prefix-ab", "--help"])
+    assert sub_help_exc.value.code == 0
+    assert "cold_trace.json" in capsys.readouterr().out
+
+    secret = "sk-prefix-ab-secret-999"
+    scenario_path = tmp_path / "prefix_ab.yaml"
+    scenario_path.write_text(
+        "\n".join(
+            [
+                f"name: prefix-ab-{secret}",
+                "model: mock-llm",
+                "num_requests: 3",
+                "max_concurrency: 1",
+                "prompt_chars: 128",
+                "shared_prefix_ratio: 1.0",
+                "max_tokens: 4",
+                "timeout_s: 5.0",
+                "seed: 42",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    mock_cfg = MockConfig(
+        port=0,
+        ttft_ms=10.0,
+        itl_ms=2.0,
+        default_output_tokens=4,
+        prefix_cache_ttft_factor=0.25,
+    )
+    out_dir = tmp_path / "ab-out"
+    json_out_dir = tmp_path / "ab-json-out"
+
+    async with MockSSEServer(mock_cfg) as live:
+        code = await asyncio.to_thread(
+            cli.main,
+            [
+                "prefix-ab",
+                "--scenario",
+                str(scenario_path),
+                "--target",
+                live.base_url,
+                "--out-dir",
+                str(out_dir),
+                "--api-key",
+                secret,
+            ],
+        )
+        captured = capsys.readouterr()
+        assert code == 0
+        assert "cold ttft p50:" in captured.out
+        assert "warm ttft p50:" in captured.out
+        assert "ttft p50 speedup:" in captured.out
+        assert "prefix cache ab written to:" in captured.out
+        assert secret not in captured.out
+        assert secret not in captured.err
+
+        for artifact in ("cold_trace.json", "warm_trace.json", "prefix_cache_ab.json"):
+            artifact_path = out_dir / artifact
+            assert artifact_path.is_file()
+            assert secret not in artifact_path.read_text(encoding="utf-8")
+
+        parsed = PrefixCacheComparison.from_dict(
+            json.loads((out_dir / "prefix_cache_ab.json").read_text(encoding="utf-8"))
+        )
+        assert parsed.cold_trace_path == "cold_trace.json"
+        assert parsed.warm_trace_path == "warm_trace.json"
+        assert parsed.ttft_p50_speedup is not None
+
+        json_code = await asyncio.to_thread(
+            cli.main,
+            [
+                "prefix-ab",
+                "--scenario",
+                str(scenario_path),
+                "--target",
+                live.base_url,
+                "--out-dir",
+                str(json_out_dir),
+                "--api-key",
+                secret,
+                "--json",
+            ],
+        )
+        json_captured = capsys.readouterr()
+        assert json_code == 0
+        assert secret not in json_captured.out
+        cli_parsed = PrefixCacheComparison.from_dict(json.loads(json_captured.out))
+        assert cli_parsed.scenario == "prefix-ab-***"
+
+    bad_bucket_code = cli.main(
+        [
+            "prefix-ab",
+            "--scenario",
+            str(scenario_path),
+            "--target",
+            "http://127.0.0.1:9999",
+            "--out-dir",
+            str(tmp_path / "ab-bad-bucket"),
+            "--dataset-bucket",
+            "short",
+        ]
+    )
+    bad_bucket_err = capsys.readouterr().err
+    assert bad_bucket_code == 1
+    assert "Traceback" not in bad_bucket_err
+    assert len(bad_bucket_err.strip().splitlines()) == 1
+
+    bad_flag_code = cli.main(["prefix-ab", "--unknown-flag"])
+    bad_flag_err = capsys.readouterr().err
+    assert bad_flag_code == 1
+    assert "Traceback" not in bad_flag_err
+    assert len(bad_flag_err.strip().splitlines()) == 1

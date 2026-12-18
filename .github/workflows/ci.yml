@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install C++ toolchain and libcurl
         run: |
@@ -21,7 +21,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang libcurl4-openssl-dev
 
       - name: Set up uv and Python environment
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Sync dependencies
         run: uv sync --frozen

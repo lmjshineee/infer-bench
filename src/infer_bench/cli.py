@@ -2,8 +2,8 @@
 
 Implements the subcommands from SPEC §4 & V2B–V8
 (``engines`` / ``mock`` / ``profile`` / ``probe`` / ``run`` / ``compare`` / ``suite`` /
-``sweep`` / ``ladder`` / ``parity`` / ``parity-ladder`` / ``calibrate`` / ``report`` /
-``ci-gate``).
+``sweep`` / ``ladder`` / ``prefix-ab`` / ``parity`` / ``parity-ladder`` / ``calibrate`` /
+``report`` / ``ci-gate``).
 
 Exit-code contract:
 
@@ -64,7 +64,11 @@ from infer_bench.engines import (
     run_with_engine,
     serve_mock_subprocess,
 )
-from infer_bench.ladder_runner import load_ladder_traces, run_concurrency_ladder
+from infer_bench.ladder_runner import (
+    load_ladder_traces,
+    run_concurrency_ladder,
+    run_prefix_cache_ab,
+)
 from infer_bench.mock_server import MockSSEServer
 from infer_bench.parity_dashboard import detect_parity_report, write_parity_html
 from infer_bench.profiles import (
@@ -86,6 +90,7 @@ from infer_bench.schemas import (
     BenchmarkReport,
     CompareResult,
     CompareRules,
+    DatasetSample,
     LatencyStats,
     MockConfig,
     ParityRules,
@@ -207,7 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="command",
         required=True,
         metavar=(
-            "{engines,mock,profile,probe,run,compare,suite,sweep,ladder,"
+            "{engines,mock,profile,probe,run,compare,suite,sweep,ladder,prefix-ab,"
             "parity,parity-ladder,calibrate,report,ci-gate}"
         ),
     )
@@ -556,6 +561,57 @@ def build_parser() -> argparse.ArgumentParser:
         help="TTFT trigger rule in real_target mode (default: first_non_empty)",
     )
 
+    prefix_ab = subparsers.add_parser(
+        "prefix-ab",
+        help="run paired cold/warm prefix-cache A/B benchmarks and measure TTFT speedup",
+        description="Execute paired cache_prompt=false and cache_prompt=true runs against a "
+        "target server and write cold_trace.json, warm_trace.json, and prefix_cache_ab.json.",
+    )
+    prefix_ab.add_argument("--scenario", required=True, help="path to the scenario YAML file")
+    prefix_ab.add_argument(
+        "--out-dir",
+        required=True,
+        help="directory for cold_trace.json, warm_trace.json, and prefix_cache_ab.json",
+    )
+    _add_connection_args(
+        prefix_ab,
+        target_help="base URL of the target server (optional when --profile is set)",
+    )
+    prefix_ab.add_argument(
+        "--dataset",
+        default=None,
+        help="optional JSONL dataset path (OpenAI/ShareGPT/prompt)",
+    )
+    prefix_ab.add_argument(
+        "--dataset-bucket",
+        choices=("short", "medium", "long"),
+        default=None,
+        help="optional prompt length bucket filter when --dataset is set",
+    )
+    prefix_ab.add_argument(
+        "--shared-prefix",
+        default="",
+        help="shared prefix string injected according to scenario.shared_prefix_ratio",
+    )
+    prefix_ab.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="optional sampling temperature forwarded in request JSON",
+    )
+    prefix_ab.add_argument(
+        "--ttft-mode",
+        choices=("first_non_empty", "content_only"),
+        default="first_non_empty",
+        help="TTFT trigger rule in real_target mode (default: first_non_empty)",
+    )
+    prefix_ab.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print PrefixCacheComparison as JSON",
+    )
+
     parity = subparsers.add_parser(
         "parity",
         help="replay real trace(s) through llm_server and generate a Real-vs-Sim parity report",
@@ -749,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         if effective_argv and effective_argv[0] in (
             "sweep",
             "ladder",
+            "prefix-ab",
             "report",
             "ci-gate",
             "probe",
@@ -778,6 +835,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_sweep(args)
         if args.command == "ladder":
             return _cmd_ladder(args)
+        if args.command == "prefix-ab":
+            return _cmd_prefix_ab(args)
         if args.command == "parity":
             return _cmd_parity(args)
         if args.command == "parity-ladder":
@@ -1604,6 +1663,35 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- ladder & parity
 
 
+def _prepare_real_target_workload(
+    args: argparse.Namespace,
+    profile_headers: Mapping[str, str],
+) -> tuple[ScenarioConfig, list[DatasetSample] | None]:
+    scenario = load_scenario(args.scenario)
+    if args.dataset is None and (args.dataset_bucket is not None or args.shared_prefix):
+        raise ValueError("--dataset-bucket and --shared-prefix require --dataset")
+    samples = None
+    if args.dataset is not None:
+        loaded_samples, _summary = load_jsonl_dataset(args.dataset)
+        samples = sample_dataset(
+            loaded_samples,
+            count=scenario.num_requests,
+            seed=scenario.seed,
+            bucket=args.dataset_bucket,
+            shared_prefix_ratio=scenario.shared_prefix_ratio,
+            shared_prefix=args.shared_prefix,
+        )
+    effective_scenario = (
+        replace(
+            scenario,
+            extra_headers=_merge_headers(profile_headers, scenario.extra_headers),
+        )
+        if profile_headers
+        else scenario
+    )
+    return effective_scenario, samples
+
+
 def _cmd_ladder(args: argparse.Namespace) -> int:
     effective_api_key: str | None = args.api_key
     try:
@@ -1615,28 +1703,7 @@ def _cmd_ladder(args: argparse.Namespace) -> int:
             require_target=True,
         )
         assert effective_target is not None
-        scenario = load_scenario(args.scenario)
-        if args.dataset is None and (args.dataset_bucket is not None or args.shared_prefix):
-            raise ValueError("--dataset-bucket and --shared-prefix require --dataset")
-        samples = None
-        if args.dataset is not None:
-            loaded_samples, _summary = load_jsonl_dataset(args.dataset)
-            samples = sample_dataset(
-                loaded_samples,
-                count=scenario.num_requests,
-                seed=scenario.seed,
-                bucket=args.dataset_bucket,
-                shared_prefix_ratio=scenario.shared_prefix_ratio,
-                shared_prefix=args.shared_prefix,
-            )
-        effective_scenario = (
-            replace(
-                scenario,
-                extra_headers=_merge_headers(profile_headers, scenario.extra_headers),
-            )
-            if profile_headers
-            else scenario
-        )
+        effective_scenario, samples = _prepare_real_target_workload(args, profile_headers)
         manifest = asyncio.run(
             run_concurrency_ladder(
                 effective_scenario,
@@ -1662,6 +1729,76 @@ def _cmd_ladder(args: argparse.Namespace) -> int:
         f"concurrencies: {','.join(str(c) for c in manifest.concurrencies)}",
         f"steps completed: {len(manifest.steps)}",
         f"manifest written to: {manifest_path}",
+    ]
+    sys.stdout.write(_redact_api_key("\n".join(summary_lines) + "\n", effective_api_key))
+    return EXIT_OK
+
+
+def _cmd_prefix_ab(args: argparse.Namespace) -> int:
+    effective_api_key: str | None = args.api_key
+    try:
+        effective_target, effective_api_key, profile_headers = resolve_connection(
+            target=args.target,
+            api_key=args.api_key,
+            api_key_env=args.api_key_env,
+            profile_name=args.profile,
+            require_target=True,
+        )
+        assert effective_target is not None
+        effective_scenario, samples = _prepare_real_target_workload(args, profile_headers)
+        comparison = asyncio.run(
+            run_prefix_cache_ab(
+                effective_scenario,
+                args.out_dir,
+                target_url=_normalize_engine_target(effective_target),
+                api_key=effective_api_key,
+                samples=samples,
+                temperature=args.temperature,
+                ttft_mode=args.ttft_mode,
+                dataset_path=str(args.dataset) if args.dataset is not None else None,
+            )
+        )
+    except KeyboardInterrupt:
+        return _fail("prefix cache A/B interrupted before comparison was written")
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+        return _fail(_redact_api_key(_single_line(str(exc)), effective_api_key))
+
+    if args.as_json:
+        payload = redact_value(comparison.to_dict(), effective_api_key)
+        output = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        sys.stdout.write(_redact_api_key(output, effective_api_key))
+        return EXIT_OK
+
+    out_dir = Path(args.out_dir)
+    cold_p50 = (
+        f"{comparison.cold_ttft_p50_ms:.2f} ms"
+        if comparison.cold_ttft_p50_ms is not None
+        else "n/a"
+    )
+    warm_p50 = (
+        f"{comparison.warm_ttft_p50_ms:.2f} ms"
+        if comparison.warm_ttft_p50_ms is not None
+        else "n/a"
+    )
+    if comparison.ttft_p50_speedup is not None and comparison.ttft_p50_reduction_pct is not None:
+        speedup_text = (
+            f"{comparison.ttft_p50_speedup:.2f}x ({comparison.ttft_p50_reduction_pct:+.1f}%)"
+        )
+    else:
+        speedup_text = "n/a"
+    summary_lines = [
+        f"scenario: {comparison.scenario}",
+        f"cold ttft p50: {cold_p50}",
+        f"warm ttft p50: {warm_p50}",
+        f"ttft p50 speedup: {speedup_text}",
+        (
+            "warm cache hit rate: "
+            f"{comparison.warm_cache_hit_rate * 100:.1f}% "
+            f"({comparison.warm_cached_tokens_total}/{comparison.warm_prompt_tokens_total} tokens)"
+        ),
+        f"cold trace written to: {out_dir / 'cold_trace.json'}",
+        f"warm trace written to: {out_dir / 'warm_trace.json'}",
+        f"prefix cache ab written to: {out_dir / 'prefix_cache_ab.json'}",
     ]
     sys.stdout.write(_redact_api_key("\n".join(summary_lines) + "\n", effective_api_key))
     return EXIT_OK

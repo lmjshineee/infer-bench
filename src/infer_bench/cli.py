@@ -84,6 +84,7 @@ from infer_bench.profiles import (
     save_profile,
 )
 from infer_bench.real_target import (
+    LlamaServerConfig,
     load_trace,
     probe_target,
     run_real_benchmark,
@@ -155,6 +156,77 @@ def _add_connection_args(
         "--api-key-env",
         default=None,
         help="read bearer token from the named environment variable",
+    )
+
+
+def _add_llama_server_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--llama-model",
+        default=None,
+        help=(
+            "path to a local GGUF model file to launch a managed llama-server "
+            "(mutually exclusive with --target/--profile)"
+        ),
+    )
+    subparser.add_argument(
+        "--llama-bin",
+        default=None,
+        help="executable name or path for managed llama-server (default: llama-server)",
+    )
+    subparser.add_argument(
+        "--llama-host",
+        default=None,
+        help="bind host for managed llama-server (default: 127.0.0.1)",
+    )
+    subparser.add_argument(
+        "--llama-port",
+        type=int,
+        default=None,
+        help="bind port for managed llama-server (default: 8099)",
+    )
+    subparser.add_argument(
+        "--llama-parallel",
+        type=int,
+        default=None,
+        help="parallel slots (-np) for managed llama-server (default: 8)",
+    )
+    subparser.add_argument(
+        "--llama-ctx-size",
+        type=int,
+        default=None,
+        help="context size (-c) for managed llama-server (default: 16384)",
+    )
+    subparser.add_argument(
+        "--llama-gpu-layers",
+        type=int,
+        default=None,
+        help="GPU layers (-ngl) for managed llama-server (default: 99)",
+    )
+    subparser.add_argument(
+        "--llama-alias",
+        default=None,
+        help="optional served model alias (--alias) for managed llama-server",
+    )
+    subparser.add_argument(
+        "--llama-cache-prompt",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "enable/disable server-side --cache-prompt for managed llama-server "
+            "(default: enabled)"
+        ),
+    )
+    subparser.add_argument(
+        "--llama-slots",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable/disable server-side --slots for managed llama-server (default: enabled)",
+    )
+    subparser.add_argument(
+        "--llama-startup-timeout",
+        type=float,
+        default=None,
+        help="readiness timeout in seconds for managed llama-server (default: 60.0)",
     )
 
 
@@ -528,8 +600,11 @@ def build_parser() -> argparse.ArgumentParser:
     ladder.add_argument("--out-dir", required=True, help="directory for ladder artifacts")
     _add_connection_args(
         ladder,
-        target_help="base URL of the target server (optional when --profile is set)",
+        target_help=(
+            "base URL of the target server (optional when --profile or --llama-model is set)"
+        ),
     )
+    _add_llama_server_args(ladder)
     ladder.add_argument(
         "--dataset",
         default=None,
@@ -579,8 +654,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_connection_args(
         prefix_ab,
-        target_help="base URL of the target server (optional when --profile is set)",
+        target_help=(
+            "base URL of the target server (optional when --profile or --llama-model is set)"
+        ),
     )
+    _add_llama_server_args(prefix_ab)
     prefix_ab.add_argument(
         "--dataset",
         default=None,
@@ -1701,6 +1779,53 @@ def _prepare_real_target_workload(
     return effective_scenario, samples
 
 
+_LLAMA_SECONDARY_FLAGS: tuple[tuple[str, str], ...] = (
+    ("llama_bin", "--llama-bin"),
+    ("llama_host", "--llama-host"),
+    ("llama_port", "--llama-port"),
+    ("llama_parallel", "--llama-parallel"),
+    ("llama_ctx_size", "--llama-ctx-size"),
+    ("llama_gpu_layers", "--llama-gpu-layers"),
+    ("llama_alias", "--llama-alias"),
+    ("llama_cache_prompt", "--llama-cache-prompt"),
+    ("llama_slots", "--llama-slots"),
+    ("llama_startup_timeout", "--llama-startup-timeout"),
+)
+
+
+def _build_llama_server_config(
+    args: argparse.Namespace,
+    *,
+    api_key: str | None,
+) -> LlamaServerConfig | None:
+    if args.llama_model is None:
+        for attr, flag in _LLAMA_SECONDARY_FLAGS:
+            if getattr(args, attr) is not None:
+                raise ValueError(f"{flag} requires --llama-model")
+        return None
+    if args.target is not None or args.profile is not None:
+        raise ValueError("--llama-model cannot be combined with --target or --profile")
+    model_path = Path(args.llama_model)
+    if not model_path.is_file():
+        raise ValueError(f"--llama-model file not found: {args.llama_model}")
+    return LlamaServerConfig(
+        model_path=model_path,
+        host="127.0.0.1" if args.llama_host is None else args.llama_host,
+        port=8099 if args.llama_port is None else args.llama_port,
+        parallel=8 if args.llama_parallel is None else args.llama_parallel,
+        ctx_size=16384 if args.llama_ctx_size is None else args.llama_ctx_size,
+        gpu_layers=99 if args.llama_gpu_layers is None else args.llama_gpu_layers,
+        cache_prompt=True if args.llama_cache_prompt is None else args.llama_cache_prompt,
+        slots=True if args.llama_slots is None else args.llama_slots,
+        alias=args.llama_alias,
+        api_key=api_key,
+        executable="llama-server" if args.llama_bin is None else args.llama_bin,
+        startup_timeout_s=(
+            60.0 if args.llama_startup_timeout is None else args.llama_startup_timeout
+        ),
+    )
+
+
 def _cmd_ladder(args: argparse.Namespace) -> int:
     effective_api_key: str | None = args.api_key
     try:
@@ -1709,16 +1834,22 @@ def _cmd_ladder(args: argparse.Namespace) -> int:
             api_key=args.api_key,
             api_key_env=args.api_key_env,
             profile_name=args.profile,
-            require_target=True,
+            require_target=args.llama_model is None,
         )
-        assert effective_target is not None
+        llama_config = _build_llama_server_config(args, api_key=effective_api_key)
+        if llama_config is None:
+            assert effective_target is not None
+            target_url: str | None = _normalize_engine_target(effective_target)
+        else:
+            target_url = None
         effective_scenario, samples = _prepare_real_target_workload(args, profile_headers)
         manifest = asyncio.run(
             run_concurrency_ladder(
                 effective_scenario,
                 args.concurrencies,
                 args.out_dir,
-                target_url=_normalize_engine_target(effective_target),
+                target_url=target_url,
+                llama_config=llama_config,
                 api_key=effective_api_key,
                 samples=samples,
                 temperature=args.temperature,
@@ -1737,8 +1868,10 @@ def _cmd_ladder(args: argparse.Namespace) -> int:
         f"scenario: {manifest.scenario}",
         f"concurrencies: {','.join(str(c) for c in manifest.concurrencies)}",
         f"steps completed: {len(manifest.steps)}",
-        f"manifest written to: {manifest_path}",
     ]
+    if manifest.provenance.model_sha256:
+        summary_lines.append(f"model sha256: {manifest.provenance.model_sha256}")
+    summary_lines.append(f"manifest written to: {manifest_path}")
     sys.stdout.write(_redact_api_key("\n".join(summary_lines) + "\n", effective_api_key))
     return EXIT_OK
 
@@ -1751,15 +1884,21 @@ def _cmd_prefix_ab(args: argparse.Namespace) -> int:
             api_key=args.api_key,
             api_key_env=args.api_key_env,
             profile_name=args.profile,
-            require_target=True,
+            require_target=args.llama_model is None,
         )
-        assert effective_target is not None
+        llama_config = _build_llama_server_config(args, api_key=effective_api_key)
+        if llama_config is None:
+            assert effective_target is not None
+            target_url: str | None = _normalize_engine_target(effective_target)
+        else:
+            target_url = None
         effective_scenario, samples = _prepare_real_target_workload(args, profile_headers)
         comparison = asyncio.run(
             run_prefix_cache_ab(
                 effective_scenario,
                 args.out_dir,
-                target_url=_normalize_engine_target(effective_target),
+                target_url=target_url,
+                llama_config=llama_config,
                 api_key=effective_api_key,
                 samples=samples,
                 temperature=args.temperature,
@@ -1812,10 +1951,16 @@ def _cmd_prefix_ab(args: argparse.Namespace) -> int:
             f"{comparison.warm_cache_hit_rate * 100:.1f}% "
             f"({comparison.warm_cached_tokens_total}/{comparison.warm_prompt_tokens_total} tokens)"
         ),
-        f"cold trace written to: {out_dir / 'cold_trace.json'}",
-        f"warm trace written to: {out_dir / 'warm_trace.json'}",
-        f"prefix cache ab written to: {out_dir / 'prefix_cache_ab.json'}",
     ]
+    if comparison.provenance.model_sha256:
+        summary_lines.append(f"model sha256: {comparison.provenance.model_sha256}")
+    summary_lines.extend(
+        [
+            f"cold trace written to: {out_dir / 'cold_trace.json'}",
+            f"warm trace written to: {out_dir / 'warm_trace.json'}",
+            f"prefix cache ab written to: {out_dir / 'prefix_cache_ab.json'}",
+        ]
+    )
     if html_written is not None:
         summary_lines.append(f"prefix cache ab dashboard written to: {html_written}")
     sys.stdout.write(_redact_api_key("\n".join(summary_lines) + "\n", effective_api_key))

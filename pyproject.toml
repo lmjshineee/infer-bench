@@ -1,6 +1,6 @@
 [project]
 name = "infer-bench"
-version = "0.3.0"
+version = "0.4.0"
 description = "Lightweight LLM inference load tester and SLO regression harness"
 readme = "README.md"
 license = { text = "MIT" }

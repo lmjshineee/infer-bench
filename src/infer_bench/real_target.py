@@ -193,11 +193,20 @@ class LlamaServerConfig:
         _validate_llama_server_config(self)
 
 
+def _reject_control_chars(value: str, name: str) -> None:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"{name} must not contain CR, LF, or NUL characters")
+
+
 def _validate_llama_server_config(config: LlamaServerConfig) -> None:
     if not isinstance(config.model_path, str | Path) or not str(config.model_path).strip():
         raise ValueError("model_path must be a non-empty path")
+    _reject_control_chars(str(config.model_path), "model_path")
     _validate_non_empty_str(config.host, "host")
+    _reject_control_chars(config.host, "host")
     _require_int(config.port, "port", minimum=1)
+    if config.port > 65535:
+        raise ValueError(f"port must be <= 65535, got {config.port}")
     _require_int(config.parallel, "parallel", minimum=1)
     _require_int(config.ctx_size, "ctx_size", minimum=1)
     _require_int(config.gpu_layers, "gpu_layers", minimum=0)
@@ -205,11 +214,16 @@ def _validate_llama_server_config(config: LlamaServerConfig) -> None:
         raise ValueError(f"cache_prompt must be a boolean, got {config.cache_prompt!r}")
     if not isinstance(config.slots, bool):
         raise ValueError(f"slots must be a boolean, got {config.slots!r}")
-    if config.alias is not None and not isinstance(config.alias, str):
-        raise ValueError(f"alias must be a string or None, got {config.alias!r}")
-    if config.api_key is not None and not isinstance(config.api_key, str):
-        raise ValueError(f"api_key must be a string or None, got {config.api_key!r}")
+    if config.alias is not None:
+        if not isinstance(config.alias, str):
+            raise ValueError(f"alias must be a string or None, got {config.alias!r}")
+        _reject_control_chars(config.alias, "alias")
+    if config.api_key is not None:
+        if not isinstance(config.api_key, str):
+            raise ValueError(f"api_key must be a string or None, got {config.api_key!r}")
+        _reject_control_chars(config.api_key, "api_key")
     _validate_non_empty_str(config.executable, "executable")
+    _reject_control_chars(config.executable, "executable")
     _require_positive_number(config.startup_timeout_s, "startup_timeout_s")
 
 

@@ -118,7 +118,7 @@ flowchart LR
 | `scenario.py` | 严格校验场景 YAML（拒绝未知键、拒绝把 `bool` 当整数、校验 `extra_headers` 无 CR/LF），确定性生成正式与预热提示词（含共享前缀比例控制） |
 | `mock_server.py` | 基于 `aiohttp` 的确定性本地 Mock SSE Server，支持 TTFT/ITL 模拟、前缀缓存命中加速、`fail_rate` HTTP 故障注入与 `disconnect_after_tokens` 中途断流 |
 | `runner.py` | Python 异步压测参考实现：`SSEStreamDecoder` 字节级增量解码、无限连接池 + `Semaphore` 并发控制、开环 `arrival_rate_rps` 节拍、预热与错误分类 |
-| `real_target.py` | 真实目标接入与 Trace 引擎：规范化 OpenAI 基址（`resolve_openai_endpoint`）、`/models`+`/health`+`/slots` 探活（`probe_target`）、本机 `llama-server` 生命周期托管与 SHA-256 溯源、`DatasetSample` 直通、思维链 `ttft_mode` 双口径计时与逐请求 `BenchmarkTrace` 采集 |
+| `real_target.py` | 真实目标接入与 Trace 引擎：规范化 OpenAI 基址（`resolve_openai_endpoint`）、`/models`+`/health`+`/slots` 探活（`probe_target`）、本机 `llama-server` 生命周期托管（校验端口 `1..65535` 与控制字符，已通过 `--llama-model` 接入 `ladder`/`prefix-ab`）与 SHA-256 溯源、`DatasetSample` 直通、思维链 `ttft_mode` 双口径计时与逐请求 `BenchmarkTrace` 采集 |
 | `metrics.py` | 线性插值分位数（`mean`/`p50`/`p95`/`p99`/`min`/`max`）与报告聚合，执行错误隔离硬规则及 goodput 口径计算 |
 | `compare.py` | 相对 SLO 回归门禁（`ttft_p95_pct`、`itl_p95_pct`、`throughput_drop_pct`、`error_rate`）；统一“正值代表变差”，缺失延迟桶时以 `+inf` fail-closed |
 | `engines.py` | 多引擎发现（`discover_engine`/`discover_engines`）、fail-closed 解析（`resolve_engine`）、外部二进制子进程调度（`run_with_engine`/`serve_mock_subprocess`）与输出结构校验 |
@@ -143,7 +143,7 @@ flowchart LR
 | `scenarios/` | 内置 YAML 与负载集：`smoke_mock.yaml`（轻量冒烟）、`v1_high_conc.yaml` / `v1_sustained.yaml`（高并发竞技场）、`v3_real_target.yaml`（真实服务特性模板）、`v4_suite_smoke.yaml`（矩阵套件模板）、`v7_llama_qwen05b.yaml`（本机 `llama-server` 场景模板）及 `prompts_sample.jsonl` |
 | `scripts/` | 独立评测与红队脚本：`v1_arena.py`（高并发多轮中位数与峰值 RSS 竞技场）、`v3_chaos_arena.py`（跨引擎混沌对抗靶机与不变量校验）、`v6_e2e_redteam.py`（端到端安全/契约红队审计）、`v7_sim_parity_audit.py`（Real-vs-Sim 契约与脱敏不变量审计）、`v8_calibration_audit.py`（Cost Model 校准留出隔离与脱敏审计） |
 | `tests/acceptance/` | 锁定验收测试（`test_v0_acceptance.py` 至 `test_v8_acceptance.py`，共 8 套），由 Architect 维护，约束各版本公共契约 |
-| `tests/unit/` | 单元与 CLI 行为测试（27 个测试文件），覆盖各模块边界条件、畸形输入、安全脱敏、三引擎加固与异常路径 |
+| `tests/unit/` | 单元与 CLI 行为测试（28 个测试文件），覆盖各模块边界条件、畸形输入、安全脱敏、三引擎加固与异常路径 |
 | `.github/workflows/ci.yml` | GitHub Actions CI 工作流（Node 24 原生 Actions）：串行验证 Rust release 构建与测试、C++20 `clang++` 构建与测试、`ruff`、全量 `pytest` 及 4 套交叉引擎/红队审计脚本 |
 | `.github/workflows/release.yml` | 多平台 Release 工作流（`v*` tag 触发）：构建并冒烟验证 Python wheel/sdist 与 `linux-x86_64` / `macos-arm64` 原生引擎归档，自动生成 `SHA256SUMS.txt` 并发布 GitHub Release |
 
@@ -234,3 +234,4 @@ split = extract_reasoning_split(chunks)
 | `hardening`（`v0.1.0`） | Phase 1–3 安全、三引擎与 CLI/CI 加固：结构化/HTML 脱敏、`0600` 原子写、有限数 fail-closed 门禁、三引擎统一 `SplitMix64` PRNG 与 4 MiB SSE 行缓冲上限、`compare --json-out`、`--version`、GitHub Actions CI | `tests/unit/test_phase1_hardening.py`、`test_phase2_hardening.py`、`test_phase3_hardening.py` |
 | `v0.2.0` | 暴露 `prefix-ab` CLI 子命令、新增 `linux-x86_64` / `macos-arm64` 多平台原生引擎 Release 流水线、升级 CI Actions 至 Node 24 原生版本 | `tests/unit/test_v8_cli.py`、`.github/workflows/release.yml` |
 | `v0.3.0` | 补齐下游闭环：`report` 与 `prefix-ab --html-out` 支持 `prefix_cache_ab.json` 离线 HTML/SVG 战报，`ci-gate` 支持 `calibration.json` JUnit XML 与 GitHub Summary 导出 | `tests/unit/test_v9_downstream_closure.py` |
+| `v0.4.0` | 本机 `llama-server` 一键托管 CLI：`ladder` 与 `prefix-ab` 新增 `--llama-model` 等托管参数、GGUF SHA-256 溯源输出及退出回收，并加固端口范围与控制字符校验 | `tests/unit/test_v10_managed_llama_cli.py` |

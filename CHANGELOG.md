@@ -2,6 +2,16 @@
 
 All notable changes to `infer-bench` are documented in this file.
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- **Managed local `llama-server` CLI integration**: Added `--llama-model`, `--llama-bin`, `--llama-host`, `--llama-port`, `--llama-parallel`, `--llama-ctx-size`, `--llama-gpu-layers`, `--llama-alias`, `--llama-cache-prompt`/`--no-llama-cache-prompt`, `--llama-slots`/`--no-llama-slots`, and `--llama-startup-timeout` to `infer-bench ladder` and `infer-bench prefix-ab` (mutually exclusive with `--target`/`--profile`, fail-closed on orphan flags or missing model files), automatically recording GGUF SHA-256 provenance, reporting `model sha256:` in CLI output, and cleaning up the managed subprocess on exit.
+
+### Changed
+
+- **Upfront `LlamaServerConfig` validation**: Tightened port bounds to `1 <= port <= 65535` and rejected `CR`/`LF`/`NUL` control characters in `model_path`, `host`, `alias`, `api_key`, and `executable` before subprocess launch.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

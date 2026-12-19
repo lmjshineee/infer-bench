@@ -136,8 +136,8 @@ uv run infer-bench ci-gate \
 | `compare` | 对比基线与候选 JSON 报告并做相对 SLO 回归门禁（可导出供 `ci-gate` 消费的 JSON） | `baseline candidate [--max-ttft-p95-pct] [--max-itl-p95-pct] [--max-throughput-drop-pct] [--max-error-rate] [--json-out]` | `0` / `2` / `1` |
 | `suite` | 按 YAML 矩阵编排多引擎 × 多场景 × 多轮中位数与可选基线门禁，输出 `summary.json` 与 `report.md` | `--config --out-dir [--profile] [--target] [--api-key\|--api-key-env]` | `0` / `2` / `1` |
 | `sweep` | 按递增并发阶梯压测，评估绝对 SLO 上限并定位 `max_safe_concurrency` 与 `peak_safe_tok_s` | `--scenario --concurrencies --out-dir [--engine] [--engine-bin] [--profile] [--target] [--api-key\|--api-key-env] [--max-ttft-p95-ms] [--max-itl-p95-ms] [--max-e2e-p95-ms] [--max-error-rate] [--stop-on-violation]` | `0` / `2` / `1` |
-| `ladder` | 按并发阶梯采集真实逐请求 `BenchmarkTrace`，落盘 `manifest.json` 供 `parity-ladder` / `calibrate` 消费 | `--scenario --concurrencies --out-dir [--profile] [--target] [--api-key\|--api-key-env] [--dataset] [--temperature] [--cache-prompt\|--no-cache-prompt] [--ttft-mode]` | `0` / `1` |
-| `prefix-ab` | 在相同负载下成对执行 `cache_prompt=false`/`true` 实测，量化前缀缓存 TTFT 加速与命中率 | `--scenario --out-dir [--profile] [--target] [--api-key\|--api-key-env] [--dataset] [--temperature] [--ttft-mode] [--html-out] [--json]` | `0` / `1` |
+| `ladder` | 按并发阶梯采集真实逐请求 `BenchmarkTrace`，落盘 `manifest.json` 供 `parity-ladder` / `calibrate` 消费 | `--scenario --concurrencies --out-dir ([--profile] [--target] \| --llama-model [--llama-bin] [--llama-port] ...) [--api-key\|--api-key-env] [--dataset] [--temperature] [--cache-prompt\|--no-cache-prompt] [--ttft-mode]` | `0` / `1` |
+| `prefix-ab` | 在相同负载下成对执行 `cache_prompt=false`/`true` 实测，量化前缀缓存 TTFT 加速与命中率 | `--scenario --out-dir ([--profile] [--target] \| --llama-model [--llama-bin] [--llama-port] ...) [--api-key\|--api-key-env] [--dataset] [--temperature] [--ttft-mode] [--html-out] [--json]` | `0` / `1` |
 | `parity` | 将真实压测 Trace 喂给 `llm_server` 无头模拟器回放，生成 Real vs Sim 对账报告与可选 HTML 战报 | `(--trace \| --step c=trace.json...) --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
 | `parity-ladder` | 直接读取 V8 阶梯 `manifest.json`，一键完成全档回放、Real vs Sim 对账与可选 HTML 战报 | `--manifest --llm-server-dir --out-dir [--profile] [--max-batch] [--html-out] [--max-*-err-pct]` | `0` / `2` / `1` |
 | `calibrate` | 基于实测阶梯 `manifest.json` 进行留出隔离 Cost Model 校准，产出 `calibration.json`/`calibration.md`/TS Profile 片段与可选 HTML 战报 | `--manifest --llm-server-dir --out-dir (--base-cost \| --base-cost-json) [--base-profile] [--holdout] [--max-evaluations] [--html-out] [--api-key]` | `0` / `2` / `1` |
@@ -203,6 +203,21 @@ uv run infer-bench sweep \
   --max-ttft-p95-ms 1000 \
   --stop-on-violation \
   --out-dir reports/ollama_sweep
+
+# 本机 llama-server 一键托管（自动拉起、采集 GGUF SHA-256 溯源并退出回收）
+uv run infer-bench ladder \
+  --scenario scenarios/v7_llama_qwen05b.yaml \
+  --concurrencies 1,2,4,8 \
+  --llama-model /path/to/model.gguf \
+  --llama-port 8099 \
+  --out-dir reports/llama_ladder
+
+uv run infer-bench prefix-ab \
+  --scenario scenarios/v7_llama_qwen05b.yaml \
+  --llama-model /path/to/model.gguf \
+  --llama-port 8099 \
+  --html-out reports/llama_prefix_ab/dashboard.html \
+  --out-dir reports/llama_prefix_ab
 ```
 
 ## 文档导航
@@ -210,7 +225,7 @@ uv run infer-bench sweep \
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：系统架构图、目录与模块职责、核心设计机制（多引擎发现、SSE 字节流解析与错误隔离、`dataset.py`、`real_target`/`parity`/`profiles`、V8 闭环校准）与 v0 → v8 演进速览。
 - [SPEC.md](SPEC.md)：各版本锁定需求规格、CLI 契约、数据结构与 Non-goals。
 - [AGENTS.md](AGENTS.md)：多 Agent 协作角色分工与 6 条不可违背铁律。
-- [CHANGELOG.md](CHANGELOG.md)：版本发布变更摘要与交付清单（最新 `v0.3.0`）。
+- [CHANGELOG.md](CHANGELOG.md)：版本发布变更摘要与交付清单（最新 `v0.4.0`）。
 - [LICENSE](LICENSE)：MIT 开源许可证。
 - [tasks/README.md](tasks/README.md)：历史任务看板、盲赛成绩单与并行交付记录。
 
